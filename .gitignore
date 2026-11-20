@@ -1,0 +1,6 @@
+__pycache__/
+*.egg-info/
+.neuralmap/
+.pytest_cache/
+report_out/
+data/

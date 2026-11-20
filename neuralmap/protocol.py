@@ -1,0 +1,128 @@
+"""Framework-neutral data protocol: the single contract between recorder, server, UI and reports."""
+from __future__ import annotations
+
+import base64
+import dataclasses
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+KINDS = ("linear", "conv", "attention", "embedding", "norm", "activation", "pool", "other")
+ALERT_KINDS = ("dead", "saturated", "vanishing_grad", "exploding_grad", "stalled", "loss_spike")
+
+
+@dataclass
+class LayerNode:
+    id: str
+    kind: str
+    label: str
+    in_shape: list[int] | None
+    out_shape: list[int] | None
+    params: int
+    n_units: int
+    sampled_units: list[int]
+    depth: int
+    meta: dict = field(default_factory=dict)
+
+
+@dataclass
+class Edge:
+    src: str
+    dst: str
+    kind: str = "data"  # "data" | "skip"
+
+
+@dataclass
+class Graph:
+    model_name: str
+    framework: str
+    param_count: int
+    nodes: list[LayerNode]
+    edges: list[Edge]
+
+
+@dataclass
+class LayerStats:
+    act_mean: float | None
+    act_std: float | None
+    act_hist: list[int]
+    hist_edges: list[float]  # len 32 / 33
+    dead_frac: float
+    sat_frac: float
+    unit_act: list[float]  # mean |act| per sampled unit
+    grad_norm: float | None = None
+    weight_norm: float | None = None
+    update_ratio: float | None = None
+    nonfinite: bool = False
+    feature_maps: list[str] | None = None  # base64 16x16 uint8, <=8
+    attn: dict | None = None  # {"patterns","entropy","diag","prev","first"}
+
+
+@dataclass
+class Alert:
+    step: int
+    layer: str | None
+    kind: str
+    message: str
+    evidence: dict
+
+
+@dataclass
+class Frame:
+    step: int
+    t: float
+    loss: float | None
+    layers: dict[str, LayerStats]
+    alerts: list[Alert] = field(default_factory=list)
+
+
+def clean(x):
+    """Recursively make JSON-safe: non-finite -> None, numpy -> python, tuples -> lists."""
+    if isinstance(x, dict):
+        return {k: clean(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [clean(v) for v in x]
+    if isinstance(x, np.ndarray):
+        return clean(x.tolist())
+    if isinstance(x, np.generic):
+        x = x.item()
+    if isinstance(x, float) and not math.isfinite(x):
+        return None
+    return x
+
+
+def to_dict(obj) -> dict:
+    return clean(dataclasses.asdict(obj))
+
+
+def _build(cls, d: dict, **overrides):
+    names = {f.name for f in dataclasses.fields(cls)}
+    kw = {k: v for k, v in d.items() if k in names}
+    kw.update(overrides)
+    return cls(**kw)
+
+
+def graph_from_dict(d: dict) -> Graph:
+    return _build(Graph, d,
+                  nodes=[_build(LayerNode, n) for n in d["nodes"]],
+                  edges=[_build(Edge, e) for e in d["edges"]])
+
+
+def frame_from_dict(d: dict) -> Frame:
+    return _build(Frame, d,
+                  layers={k: _build(LayerStats, v) for k, v in d["layers"].items()},
+                  alerts=[_build(Alert, a) for a in d.get("alerts", [])])
+
+
+def encode_u8_16x16(arr) -> str:
+    a = np.asarray(arr, dtype=np.float64)
+    if a.shape != (16, 16):
+        raise ValueError(f"expected (16,16) array, got {a.shape}")
+    lo, hi = a.min(), a.max()
+    scaled = np.zeros_like(a) if hi <= lo else (a - lo) / (hi - lo) * 255.0
+    return base64.b64encode(np.rint(scaled).astype(np.uint8).tobytes()).decode("ascii")
+
+
+def decode_u8_16x16(s: str) -> np.ndarray:
+    return np.frombuffer(base64.b64decode(s), dtype=np.uint8).reshape(16, 16).copy()
