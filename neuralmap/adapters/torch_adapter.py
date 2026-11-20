@@ -1,6 +1,8 @@
 """Torch adapter: graph tracing of an nn.Module by recording its first forward pass."""
 from __future__ import annotations
 
+import logging
+
 import torch
 import torch.nn as nn
 
@@ -12,6 +14,12 @@ _ACTIVATIONS = {"ReLU", "GELU", "Tanh", "Sigmoid", "SiLU", "LeakyReLU", "ELU",
 _SKIPPED = ("Dropout", "Identity", "Flatten", "Unflatten")
 _HEAD_ATTRS = ("num_heads", "n_head", "n_heads", "heads")
 
+log = logging.getLogger("neuralmap")
+
+
+def _is_leaf(module) -> bool:
+    return next(module.children(), None) is None
+
 
 def classify(module) -> str | None:
     """Layer kind for a module, or None when it should not become a graph node."""
@@ -21,7 +29,7 @@ def classify(module) -> str | None:
         return "attention"
     if any(name.startswith(s) for s in _SKIPPED):
         return None
-    if next(module.children(), None) is not None:  # containers
+    if not _is_leaf(module):  # containers
         return None
     if isinstance(module, (nn.Linear, nn.Bilinear)) or name == "LazyLinear":
         return "linear"
@@ -43,17 +51,13 @@ def candidate_modules(model) -> dict[str, nn.Module]:
     out: dict[str, nn.Module] = {}
     attention_prefixes: list[str] = []
     for name, mod in model.named_modules():
-        if name == "" and mod is not model:
-            continue
         if any(name.startswith(p) for p in attention_prefixes):
-            continue
-        if name == "" and next(mod.children(), None) is not None:
             continue
         kind = classify(mod)
         if kind is None:
             continue
         if kind == "attention":
-            attention_prefixes.append(name + ".")
+            attention_prefixes.append(name + "." if name else "")
         out[name] = mod
     return out
 
@@ -114,6 +118,12 @@ def _tensors(obj, depth=0):
 
 
 class GraphTracer:
+    """Records the first forward pass of a model as a protocol Graph.
+
+    Node depth is the call-order index; any edge spanning more than one depth step
+    (non-adjacent in call order) is marked as a "skip" edge.
+    """
+
     def __init__(self, model, max_units: int = 128):
         self.model = model
         self.max_units = max_units
@@ -141,28 +151,39 @@ class GraphTracer:
             if self._done or name in self._seen:
                 return
             self._seen.add(name)
-            ins = list(_tensors(args)) + list(_tensors(kwargs))
-            outs = list(_tensors(output))
-            self._rec[name] = {"in_shape": list(ins[0].shape) if ins else None,
-                               "out_shape": list(outs[0].shape) if outs else None}
-            matched = []
-            for t in ins:
-                src = self._producer.get(id(t))
-                if src is not None and src != name and src not in matched:
-                    matched.append(src)
-            if not matched and self._order:
-                matched = [self._order[-1]]
-            self._edges.extend((s, name) for s in matched)
+            rec = {"kind": "other", "in_shape": None, "out_shape": None, "unsupported": False}
+            self._rec[name] = rec
+            prev = self._order[-1] if self._order else None
             self._order.append(name)
-            for t in outs:
-                self._keep.append(t)
-                self._producer[id(t)] = name
+            try:
+                rec["kind"] = classify(module)
+                ins = list(_tensors(args)) + list(_tensors(kwargs))
+                outs = list(_tensors(output))
+                rec["in_shape"] = list(ins[0].shape) if ins else None
+                rec["out_shape"] = list(outs[0].shape) if outs else None
+                matched = []
+                for t in ins:
+                    src = self._producer.get(id(t))
+                    if src is not None and src != name and src not in matched:
+                        matched.append(src)
+                if not matched and prev is not None:
+                    matched = [prev]
+                self._edges.extend((s, name) for s in matched)
+                for t in outs:
+                    self._keep.append(t)
+                    self._producer[id(t)] = name
+            except Exception:
+                rec["unsupported"] = True
+                log.warning("neuralmap: tracing failed for layer %r", name, exc_info=True)
         return hook
 
     def _root_hook(self, module, args, output):
         self._done = True
+        self._keep.clear()
+        self._producer.clear()
 
     def done(self) -> bool:
+        """True once the root module's __call__ has returned (not just its forward body)."""
         return self._done
 
     def build(self) -> Graph:
@@ -170,9 +191,11 @@ class GraphTracer:
         nodes = []
         for name in self._order:
             mod, rec = self.modules[name], self._rec[name]
-            kind = classify(mod)
+            kind = rec["kind"]
             n_units = n_units_for(mod, kind, rec["out_shape"])
             meta = {"class": type(mod).__name__}
+            if rec["unsupported"]:
+                meta["unsupported"] = True
             sat = saturating_for(mod)
             if sat is not None:
                 meta["saturating"] = sat
