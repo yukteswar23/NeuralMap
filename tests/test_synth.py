@@ -38,3 +38,12 @@ def test_synth_details(tmp_path):
     assert isinstance(ex["sample"], str) and {"value", "step"} <= set(ex)
     meta = json.loads((rd/"meta.json").read_text())
     assert {"name","model","every","started","framework"} <= set(meta)
+
+def test_synth_attention_entropy_normalised(tmp_path):
+    rd = synth_run(tmp_path / "run", steps=100, every=10)
+    for line in (rd / "frames.ndjson").read_text().splitlines():
+        for st in json.loads(line)["layers"].values():
+            if st.get("attn"):
+                assert all(0.0 <= e <= 1.0 for e in st["attn"]["entropy"])
+                for k in ("diag", "prev", "first"):
+                    assert all(0.0 <= v <= 1.0 for v in st["attn"][k])

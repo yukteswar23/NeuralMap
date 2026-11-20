@@ -66,8 +66,10 @@ def _ema(y, alpha=0.1):
     return out
 
 
-def _fig_loss(frames, steps, out_dir, written):
+def _fig_loss(frames, steps, out_dir, written) -> bool:
     y = np.array([np.nan if f.get("loss") is None else f["loss"] for f in frames], float)
+    if not np.isfinite(y).any():
+        return False
     fig, ax = plt.subplots(figsize=(3.4, 2.4))
     ax.plot(steps, y, color=PALETTE[0], lw=0.6, alpha=0.35, label="raw")
     ax.plot(steps, _ema(y), color=PALETTE[0], lw=1.2, label=r"EMA ($\alpha$=0.1)")
@@ -75,22 +77,30 @@ def _fig_loss(frames, steps, out_dir, written):
     ax.set_ylabel("loss")
     ax.legend(frameon=False)
     _save(fig, out_dir, "loss", written)
+    return True
 
 
-def _heatmap(frames, steps, ids, key, out_dir, written, name, cbar_label, transform=None, vmin=None, vmax=None, cmap="viridis"):
+def _heatmap(frames, steps, ids, key, out_dir, written, name, cbar_label, transform=None, vmin=None,
+             vmax=None, cmap="viridis", clip_pct=None) -> bool:
     mat = np.vstack([_series(frames, i, key) for i in ids]) if ids else np.empty((0, len(frames)))
     if transform:
         with np.errstate(divide="ignore", invalid="ignore"):
             mat = transform(mat)
         mat[~np.isfinite(mat)] = np.nan
+    if not ids or not np.isfinite(mat).any():
+        return False
+    if clip_pct:  # robust colour scale so one outlier layer does not wash out the rest
+        vmin, vmax = np.nanpercentile(mat, clip_pct)
+        if vmax <= vmin:
+            vmax = vmin + 1e-9
     mat = np.ma.masked_invalid(mat)
     h = max(2.0, 0.17 * len(ids) + 0.8)
     fig, ax = plt.subplots(figsize=(4.8, h))
     cm = plt.get_cmap(cmap).copy()
     cm.set_bad("#e6e6e6")
-    x0, x1 = (steps[0], steps[-1]) if len(steps) else (0, 1)
+    x0, x1 = steps[0], steps[-1]
     if x1 == x0:
-        x1 = x0 + 1
+        x0, x1 = x0 - 0.5, x1 + 0.5
     im = ax.imshow(mat, aspect="auto", cmap=cm, vmin=vmin, vmax=vmax, interpolation="nearest",
                    extent=[x0, x1, len(ids) - 0.5, -0.5])
     ax.set_yticks(range(len(ids)))
@@ -99,43 +109,52 @@ def _heatmap(frames, steps, ids, key, out_dir, written, name, cbar_label, transf
     ax.set_ylabel("layer (depth order)")
     for s in ax.spines.values():
         s.set_visible(True)
-    cb = fig.colorbar(im, ax=ax, pad=0.02, fraction=0.04)
+    cb = fig.colorbar(im, ax=ax, pad=0.02, fraction=0.04, extend="both" if clip_pct else "neither")
     cb.set_label(cbar_label)
     cb.outline.set_linewidth(0.6)
     _save(fig, out_dir, name, written)
+    return True
 
 
-def _fig_update_ratio(frames, steps, param_ids, out_dir, written):
+def _fig_update_ratio(frames, steps, param_ids, out_dir, written) -> bool:
+    if not param_ids:
+        return False
     fig, ax = plt.subplots(figsize=(4.4, 2.8))
     ax.axhspan(1e-4, 1e-2, color="#bbbbbb", alpha=0.35, lw=0, zorder=0)
-    ax.text(steps[-1] if len(steps) else 1, 1.2e-2, "typical", ha="right", va="bottom", fontsize=7, color="#555555")
-    cyc = [PALETTE[i % 5] for i in range(len(param_ids))]  # grey reserved for the band label
+    ax.text(0.99, 8.5e-3, "typical (1e-4 to 1e-2)", transform=ax.get_yaxis_transform(), ha="right", va="top",
+            fontsize=7, color="#444444")
     styles = ["-", "--", ":", "-."]
+    mk = "o" if len(steps) == 1 else None
     for k, lid in enumerate(param_ids):
         y = _series(frames, lid, "update_ratio")
         y = np.where(y > 0, y, np.nan)
-        ax.plot(steps, y, color=cyc[k], ls=styles[(k // 5) % 4], lw=0.9, label=lid)
+        ax.plot(steps, y, color=PALETTE[k % 5], ls=styles[(k // 5) % 4], lw=0.9, label=lid, marker=mk, ms=3)
     ax.set_yscale("log")
+    ax.set_xlim(steps[0], steps[-1] if steps[-1] > steps[0] else steps[0] + 1)
     ax.set_xlabel("training step")
     ax.set_ylabel(r"update ratio $\|\Delta W\| / \|W\|$")
-    if param_ids:
-        ax.legend(frameon=False, fontsize=5.5, ncol=2 if len(param_ids) > 8 else 1,
-                  loc="center left", bbox_to_anchor=(1.01, 0.5))
+    ax.legend(frameon=False, fontsize=6.5, ncol=2 if len(param_ids) > 8 else 1,
+              loc="center left", bbox_to_anchor=(1.01, 0.5))
     _save(fig, out_dir, "update_ratio", written)
+    return True
 
 
-def _fig_attention(frames, attn_ids, out_dir, written):
-    final = frames[-1]
+def attention_entropy_data(frames, attn_ids) -> dict[str, np.ndarray]:
+    """Final-frame per-head normalised entropy (H/log S in [0, 1]) for each attention layer with data."""
     data = {}
     for lid in attn_ids:
-        a = (final["layers"].get(lid) or {}).get("attn")
+        a = (frames[-1]["layers"].get(lid) or {}).get("attn")
         if a and a.get("entropy"):
-            data[lid] = np.array([np.nan if e is None else e for e in a["entropy"]], float) / np.log(16)
-            data[lid] = np.clip(data[lid], 0, None)
+            data[lid] = np.array([np.nan if e is None else e for e in a["entropy"]], float)
+    return data
+
+
+def _fig_attention(frames, attn_ids, out_dir, written) -> bool:
+    data = attention_entropy_data(frames, attn_ids)
     if not data:
-        return
+        return False
     nh = max(len(v) for v in data.values())
-    fig, ax = plt.subplots(figsize=(max(3.4, 0.9 * len(data) * nh * 0.5 + 1.5), 2.6))
+    fig, ax = plt.subplots(figsize=(min(7.0, 2.2 + 0.9 * len(data) + 0.15 * nh * len(data)), 2.6))
     width = 0.8 / nh
     for h in range(nh):
         vals = [v[h] if h < len(v) else np.nan for v in data.values()]
@@ -146,18 +165,19 @@ def _fig_attention(frames, attn_ids, out_dir, written):
                 ax.text(x, v + 0.015, f"{v:.2f}", ha="center", va="bottom", fontsize=5.5)
     ax.set_xticks(range(len(data)))
     ax.set_xticklabels(list(data), rotation=20, ha="right")
-    ax.set_ylim(0, 1.05)
+    ax.set_ylim(0, 1.08)
     ax.set_ylabel("normalised entropy")
     ax.set_xlabel("attention layer")
-    ax.legend(frameon=False, ncol=min(nh, 4), loc="upper center", bbox_to_anchor=(0.5, 1.18))
+    ax.legend(frameon=False, ncol=min(nh, 4), loc="lower center", bbox_to_anchor=(0.5, 1.0))
     _save(fig, out_dir, "attention_entropy", written)
+    return True
 
 
-def _fig_hists(frames, ids, out_dir, written):
+def _fig_hists(frames, ids, out_dir, written) -> bool:
     final = frames[-1]["layers"]
     ids = [i for i in ids if final.get(i) and final[i].get("act_hist")][:MAX_HIST_LAYERS]
     if not ids:
-        return
+        return False
     cols = min(4, len(ids))
     rows = -(-len(ids) // cols)
     fig, axes = plt.subplots(rows, cols, figsize=(1.9 * cols, 1.5 * rows), squeeze=False)
@@ -176,6 +196,7 @@ def _fig_hists(frames, ids, out_dir, written):
             ax.set_ylabel("count")
     fig.tight_layout(h_pad=0.8, w_pad=0.6)
     _save(fig, out_dir, "activation_histograms", written)
+    return True
 
 
 def _fmt(v, spec=".3g"):
@@ -222,7 +243,11 @@ def _write_atlas(path, meta, graph, frames, roles, figures) -> None:
                          h.get("role", "–"), h.get("evidence", "–"), "no"])
     L += _table(["id", "kind", "units", "final dead %", "grad norm", "update ratio", "role", "evidence",
                  "hypothesis"], rows)
+    if not rows:
+        L.append("No layer graph recorded.")
     L += ["", "## Figures", ""]
+    if not figures:
+        L.append("No figures (no frames recorded)." if not frames else "No figures (no plottable data).")
     for fname, cap in figures:
         L.append(f"- ![{fname}]({fname}.png) **{fname}**: {cap}")
     path.write_text("\n".join(L) + "\n", encoding="utf-8")
@@ -244,26 +269,22 @@ def generate_report(run_dir: Path, out_dir: Path | None = None) -> list[Path]:
     if frames:
         steps = np.array([f["step"] for f in frames], float)
         param_ids = [n.id for n in nodes if n.params and np.isfinite(_series(frames, n.id, "update_ratio")).any()]
-        grad_ids = [i for i in ids if np.isfinite(_series(frames, i, "grad_norm")).any()] or ids
+        grad_ids = [i for i in ids if np.isfinite(_series(frames, i, "grad_norm")).any()]
         attn_ids = [n.id for n in nodes if n.kind == "attention"]
         with plt.rc_context(STYLE):
-            _fig_loss(frames, steps, out_dir, written)
-            figures.append(("loss", "Training loss versus step; thin line is the raw value, thick line the exponential moving average (alpha = 0.1)."))
-            _heatmap(frames, steps, grad_ids, "grad_norm", out_dir, written, "grad_norm_heatmap", "log$_{10}$ ‖∇W‖$_2$",
-                     transform=np.log10)
-            figures.append(("grad_norm_heatmap", "Gradient norm per parametrised layer over training on a log10 scale; grey cells have no recorded gradient."))
-            _heatmap(frames, steps, ids, "dead_frac", out_dir, written, "dead_fraction_heatmap", "dead fraction",
-                     vmin=0, vmax=1, cmap="magma")
-            figures.append(("dead_fraction_heatmap", "Fraction of dead units (never active) per layer over training."))
-            _fig_update_ratio(frames, steps, param_ids, out_dir, written)
-            figures.append(("update_ratio", "Per-layer update ratio on a log axis; the grey band marks the typical range 1e-4 to 1e-2."))
-            n0 = len(written)
-            _fig_attention(frames, attn_ids, out_dir, written)
-            if len(written) > n0:
-                figures.append(("attention_entropy", "Final attention entropy per head, normalised by the maximum log(16) of the 16-position thumbnail; low values indicate sharply focused heads."))
-            n0 = len(written)
-            _fig_hists(frames, ids, out_dir, written)
-            if len(written) > n0:
+            if _fig_loss(frames, steps, out_dir, written):
+                figures.append(("loss", "Training loss versus step; thin line is the raw value, thick line the exponential moving average (alpha = 0.1)."))
+            if _heatmap(frames, steps, grad_ids, "grad_norm", out_dir, written, "grad_norm_heatmap",
+                        "log$_{10}$ ‖∇W‖$_2$", transform=np.log10, clip_pct=(2, 98)):
+                figures.append(("grad_norm_heatmap", "Gradient norm per parametrised layer over training on a log10 scale (colour range clipped to the 2nd-98th percentile); grey cells have no recorded gradient."))
+            if _heatmap(frames, steps, ids, "dead_frac", out_dir, written, "dead_fraction_heatmap",
+                        "dead fraction", vmin=0, vmax=1, cmap="viridis"):
+                figures.append(("dead_fraction_heatmap", "Fraction of dead units (never active) per layer over training, on a fixed 0-1 scale."))
+            if _fig_update_ratio(frames, steps, param_ids, out_dir, written):
+                figures.append(("update_ratio", "Per-layer update ratio on a log axis; the grey band marks the typical range 1e-4 to 1e-2."))
+            if _fig_attention(frames, attn_ids, out_dir, written):
+                figures.append(("attention_entropy", "Final normalised attention entropy per head, H/log S (0 = one-hot, 1 = uniform); low values indicate sharply focused heads."))
+            if _fig_hists(frames, ids, out_dir, written):
                 figures.append(("activation_histograms", "Activation histograms of the final recorded frame (up to 12 layers)."))
     atlas = out_dir / "atlas.md"
     _write_atlas(atlas, meta, graph, frames, roles, figures)

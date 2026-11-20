@@ -65,7 +65,8 @@ def _attn_pattern(kind: str, sharp: float, rng) -> np.ndarray:
 def _attn_stats(patterns: list[np.ndarray]) -> dict:
     return {
         "patterns": [encode_u8_16x16(p) for p in patterns],
-        "entropy": [float(-(p * np.log(p + 1e-12)).sum(axis=1).mean()) for p in patterns],
+        "entropy": [float(np.clip(-(p * np.log(p + 1e-12)).sum(axis=1).mean() / np.log(p.shape[1]), 0.0, 1.0))
+                    for p in patterns],  # normalised by log(S): 0 = one-hot, 1 = uniform
         "diag": [float(np.diag(p).mean()) for p in patterns],
         "prev": [float(np.diag(p, -1).mean()) for p in patterns],
         "first": [float(p[:, 0].mean()) for p in patterns],
