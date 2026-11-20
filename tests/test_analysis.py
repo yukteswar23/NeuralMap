@@ -79,3 +79,85 @@ def test_topk():
         t.offer("a", 3, v, step=1, sample=f"s{v}")
     d = t.to_dict()
     assert [e["value"] for e in d["a"]["3"]] == [0.9, 0.5] and d["a"]["3"][0]["sample"] == "s0.9"
+
+
+def sat(frac):
+    s = st()
+    s.sat_frac = frac
+    return s
+
+
+def test_saturated_alert_and_role():
+    an = Analyzer(G, dead_k=2)
+    kinds = [[a.kind for a in an.update(frame(i, b=sat(0.9)))] for i in range(3)]
+    assert kinds == [[], ["saturated"], []]
+    r = an.roles()["b"]
+    assert r["role"] == "saturated" and r["hypothesis"] is False
+
+
+def test_precedence_dead_over_exploding_over_attention():
+    an = Analyzer(G, dead_k=1)
+    an.update(frame(0, a=st(dead=0.9, nonfinite=True), att=st(nonfinite=True, attn=frame(0).layers["att"].attn)))
+    r = an.roles()
+    assert r["a"]["role"] == "dead layer"
+    assert r["att"]["role"] == "unstable (exploding gradients)"
+    an.update(frame(1, b=st(upd=1e-9)))
+    assert an.roles()["b"]["role"] == "stalled (weights not updating)"
+    assert an.roles()["att"]["role"].startswith("attention:")
+
+
+def test_head_tie_break_and_evidence():
+    attn = {"patterns": [], "entropy": [0.2, 0.95], "diag": [0.8, 0.0], "prev": [0.0, 0.0], "first": [0.0, 0.0]}
+    an = Analyzer(G)
+    an.update(frame(0, att=st(attn=attn)))
+    r = an.roles()["att"]
+    assert r["role"] == "attention: self/current-token head"  # tie -> first head
+    assert "diag=0.80" in r["heads"][0]["evidence"] and "entropy=0.20" in r["heads"][0]["evidence"]
+    mixed = Analyzer._head_role({"entropy": [0.5, None], "diag": [], "prev": [None], "first": None}, 0)
+    assert mixed["role"] == "mixed head" and "first=" in mixed["evidence"]
+
+
+def test_attention_without_pattern_data():
+    an = Analyzer(G)
+    an.update(frame(0, att=st()))
+    assert an.roles()["att"]["role"] == "attention (no pattern data)"
+
+
+def test_median_rules_need_three_layers():
+    g3 = Graph("m", "torch", 4, [node("a"), node("b"), node("c")], [])
+    an = Analyzer(g3)
+    al = an.update(Frame(0, 0.0, 1.0, {"a": st(grad=1e-5), "b": st(grad=1.0), "c": st(grad=1.0)}))
+    assert [(x.layer, x.kind) for x in al] == [("a", "vanishing_grad")]
+    al = Analyzer(g3).update(Frame(0, 0.0, 1.0, {"a": st(grad=1e-5), "b": st(grad=1.0)}))
+    assert al == []
+    al = Analyzer(g3).update(Frame(0, 0.0, 1.0, {"a": st(grad=500.0), "b": st(grad=1.0), "c": st(grad=1.0)}))
+    assert [(x.layer, x.kind) for x in al] == [("a", "exploding_grad")]
+    al = Analyzer(g3).update(Frame(0, 0.0, 1.0, {"a": st(grad=500.0), "b": st(grad=1.0)}))
+    assert al == []
+
+
+def test_loss_spike_state_after_nonfinite_loss():
+    an = Analyzer(G)
+    for i in range(12):
+        an.update(frame(i, loss=1.0 + 0.01 * (i % 2)))
+    assert any(a.kind == "loss_spike" for a in an.update(frame(12, loss=5.0)))
+    an.update(frame(13, loss=float("nan")))
+    assert any(a.kind == "loss_spike" for a in an.update(frame(14, loss=9.0)))
+
+
+def test_topk_skips_nonfinite_and_copies():
+    t = TopK(k=2)
+    t.offer("a", 0, float("nan"), 0, "x")
+    t.offer("a", 0, float("inf"), 0, "x")
+    assert t.to_dict() == {}
+    t.offer("a", 0, 1.0, 0, "x")
+    t.to_dict()["a"]["0"][0]["value"] = 99
+    assert t.to_dict()["a"]["0"][0]["value"] == 1.0
+
+
+def test_every_role_has_evidence_and_flag():
+    an = Analyzer(G, dead_k=1)
+    an.update(frame(0, a=st(dead=0.9), b=st(grad=1e-9), c=sat(0.9)))
+    for lid, r in an.roles().items():
+        assert r["evidence"], lid
+        assert r["hypothesis"] is (lid == "att"), lid

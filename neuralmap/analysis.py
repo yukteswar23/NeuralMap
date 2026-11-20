@@ -32,6 +32,11 @@ class Analyzer:
         self._losses: deque = deque(maxlen=spike_window)
         self._last: dict = {}  # layer id -> latest LayerStats
 
+    @staticmethod
+    def _bump(runs: dict, lid: str, cond: bool) -> int:
+        runs[lid] = runs.get(lid, 0) + 1 if cond else 0
+        return runs[lid]
+
     def _set(self, step, layer, kind, cond, message, evidence, out):
         key = (layer, kind)
         if cond:
@@ -48,12 +53,12 @@ class Analyzer:
         median = statistics.median(grads) if len(grads) >= 3 else None
         for lid, s in frame.layers.items():
             self._last[lid] = s
-            self._dead_run[lid] = self._dead_run.get(lid, 0) + 1 if s.dead_frac > 0.5 else 0
-            self._sat_run[lid] = self._sat_run.get(lid, 0) + 1 if s.sat_frac > 0.5 else 0
-            self._set(frame.step, lid, "dead", self._dead_run[lid] >= k,
+            dead_n = self._bump(self._dead_run, lid, s.dead_frac > 0.5)
+            sat_n = self._bump(self._sat_run, lid, s.sat_frac > 0.5)
+            self._set(frame.step, lid, "dead", dead_n >= k,
                       f"{lid}: {s.dead_frac:.0%} of units dead for {k} sampled steps",
                       {"dead_frac": s.dead_frac, "frames": k}, out)
-            self._set(frame.step, lid, "saturated", self._sat_run[lid] >= k,
+            self._set(frame.step, lid, "saturated", sat_n >= k,
                       f"{lid}: {s.sat_frac:.0%} of units saturated for {k} sampled steps",
                       {"sat_frac": s.sat_frac, "frames": k}, out)
             g = s.grad_norm
@@ -83,6 +88,8 @@ class Analyzer:
             self._set(frame.step, None, "loss_spike", spike,
                       f"loss spiked to {loss:.3g} (recent mean {ev.get('mean', 0):.3g})", ev, out)
             self._losses.append(loss)
+        else:
+            self._active.discard((None, "loss_spike"))
         frame.alerts.extend(out)
         return out
 
@@ -90,21 +97,23 @@ class Analyzer:
     def _head_role(attn: dict, h: int) -> dict:
         def g(name):
             v = attn.get(name) or []
-            return v[h] if h < len(v) else 0.0
+            x = v[h] if h < len(v) else None
+            return 0.0 if x is None else x
         prev, diag, first, ent = g("prev"), g("diag"), g("first"), g("entropy")
+        e = f"entropy={ent:.2f}"
         if prev > 0.4:
-            role = "previous-token head"
+            role, ev = "previous-token head", f"prev={prev:.2f}, {e}"
         elif diag > 0.5:
-            role = "self/current-token head"
+            role, ev = "self/current-token head", f"diag={diag:.2f}, {e}"
         elif first > 0.5:
-            role = "attention-sink head"
-        elif ent > 0.9:
-            role = "broad averaging head"
-        elif ent < 0.3:
-            role = "sharp/focused head"
+            role, ev = "attention-sink head", f"first={first:.2f}, {e}"
+        elif ent > 0.9 or ent < 0.3:
+            role = "broad averaging head" if ent > 0.9 else "sharp/focused head"
+            ev = e
         else:
             role = "mixed head"
-        return {"head": h, "role": role, "evidence": f"prev={prev:.2f}, entropy={ent:.2f}"}
+            ev = f"prev={prev:.2f}, diag={diag:.2f}, first={first:.2f}, {e}"
+        return {"head": h, "role": role, "evidence": ev}
 
     def roles(self) -> dict[str, dict]:
         out: dict[str, dict] = {}
@@ -119,10 +128,19 @@ class Analyzer:
             elif (lid, "vanishing_grad") in self._active:
                 out[lid] = {"role": "gradient bottleneck", "hypothesis": False,
                             "evidence": f"grad={_fmt(s.grad_norm)}"}
+            elif (lid, "exploding_grad") in self._active:
+                out[lid] = {"role": "unstable (exploding gradients)", "hypothesis": False,
+                            "evidence": f"grad={_fmt(s.grad_norm)}, nonfinite={bool(s.nonfinite)}"}
             elif (lid, "saturated") in self._active:
                 out[lid] = {"role": "saturated", "hypothesis": False,
                             "evidence": f"sat={s.sat_frac:.0%} for {self.dead_k}+ sampled steps"}
-            elif kind == "attention" and s.attn and s.attn.get("entropy"):
+            elif (lid, "stalled") in self._active:
+                out[lid] = {"role": "stalled (weights not updating)", "hypothesis": False,
+                            "evidence": f"upd={_fmt(s.update_ratio)}"}
+            elif kind == "attention" and not (s.attn and s.attn.get("entropy")):
+                out[lid] = {"role": "attention (no pattern data)", "hypothesis": False,
+                            "evidence": f"no attention statistics recorded; dead={s.dead_frac:.0%}"}
+            elif kind == "attention":
                 heads = [self._head_role(s.attn, h) for h in range(len(s.attn["entropy"]))]
                 counts = Counter(h["role"] for h in heads)
                 top = max(counts.values())
@@ -151,4 +169,5 @@ class TopK:
         del lst[self.k:]
 
     def to_dict(self) -> dict:
-        return {layer: {str(u): list(v) for u, v in units.items()} for layer, units in self._d.items()}
+        return {layer: {str(u): [dict(e) for e in v] for u, v in units.items()}
+                for layer, units in self._d.items()}
