@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NeuralMap</title>
+<link rel="icon" href="data:,">
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three.module.js",
+    "three/addons/": "./vendor/addons/"
+  }
+}
+</script>
+<style>
+  :root {
+    --bg: #000; --blue: #1f3bff; --yellow: #f4e409; --red: #ff2a1f; --white: #f2f2f2; --grey: #3a3a3a; --dim: #8a8a8a;
+    --font: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--white); overflow: hidden; }
+  body { font: 11px/1.45 var(--font); letter-spacing: 0.04em; -webkit-font-smoothing: antialiased; }
+  #atlas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; outline: none; touch-action: none; }
+
+  #hud, #inspector, #timeline, #status { position: fixed; z-index: 2; }
+  #hud { top: 20px; left: 22px; pointer-events: none; }
+  #hud .brand { color: var(--white); font-weight: 700; letter-spacing: 0.32em; font-size: 11px; }
+  #hud .brand::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 9px; background: var(--blue);
+                        box-shadow: 0 0 10px var(--blue); vertical-align: 1px; }
+  #hud .model { margin-top: 10px; font-size: 15px; letter-spacing: 0.06em; }
+  #hud .sub { margin-top: 2px; color: var(--dim); }
+  #inspector { top: 0; right: 0; bottom: 0; }
+  #timeline { left: 0; right: 0; bottom: 0; }
+
+  #status { top: 22px; left: 50%; transform: translateX(-50%); text-align: center; pointer-events: none; white-space: nowrap; }
+  #status .status-main { letter-spacing: 0.28em; color: var(--white); }
+  #status .status-detail { margin-top: 6px; color: var(--dim); letter-spacing: 0.04em; white-space: normal; max-width: 70vw; }
+  #status.info .status-main::after { content: "▍"; margin-left: 4px; color: var(--blue); animation: blink 1s steps(1) infinite; }
+  #status.warn .status-main { color: var(--yellow); }
+  #status.error { top: 50%; transform: translate(-50%, -50%); }
+  #status.error .status-main { color: var(--red); font-size: 14px; text-shadow: 0 0 12px rgba(255, 42, 31, 0.55); }
+  #status.readout { display: flex; gap: 22px; color: var(--dim); letter-spacing: 0.18em; }
+  #status.readout span:first-child { color: var(--white); }
+  #status.readout.live span:first-child { color: var(--red); }
+  #status.readout.live span:first-child::before { content: "● "; animation: blink 1.2s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  /* picture-in-picture focus view (rendered by WebGL underneath; this is the frame) */
+  #pip { position: fixed; z-index: 1; pointer-events: none; display: none; border: 1px solid rgba(242, 242, 242, 0.14); }
+  #pip.on { display: block; }
+  #pip .pip-c { position: absolute; width: 12px; height: 12px; border: 0 solid var(--white); }
+  #pip .pip-c.tl { top: -1px; left: -1px; border-top-width: 1px; border-left-width: 1px; }
+  #pip .pip-c.tr { top: -1px; right: -1px; border-top-width: 1px; border-right-width: 1px; }
+  #pip .pip-c.bl { bottom: -1px; left: -1px; border-bottom-width: 1px; border-left-width: 1px; }
+  #pip .pip-c.br { bottom: -1px; right: -1px; border-bottom-width: 1px; border-right-width: 1px; }
+  #pip .pip-head, #pip .pip-foot { position: absolute; left: 12px; right: 12px; display: flex; justify-content: space-between; gap: 12px; }
+  #pip .pip-head { top: 9px; }
+  #pip .pip-foot { bottom: 8px; color: var(--dim); }
+  #pip .pip-tag { color: var(--yellow); letter-spacing: 0.3em; font-weight: 700; }
+  #pip .pip-id { color: var(--white); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #pip .pip-kind { color: var(--white); letter-spacing: 0.2em; }
+  #pip .pip-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  #hover-tag { position: fixed; left: 0; top: 0; z-index: 3; pointer-events: none; display: none; padding: 3px 7px;
+               background: rgba(0, 0, 0, 0.82); border-left: 2px solid var(--yellow); color: var(--white); white-space: pre; }
+  #hover-tag.on { display: block; }
+</style>
+</head>
+<body>
+<canvas id="atlas" tabindex="0"></canvas>
+<div id="hud"></div>
+<div id="inspector"></div>
+<div id="timeline"></div>
+<div id="status" class="status info"><div class="status-main">CONNECTING…</div></div>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
