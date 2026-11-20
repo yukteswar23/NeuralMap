@@ -8,7 +8,8 @@ import threading
 import torch
 import torch.nn as nn
 
-from neuralmap.adapters.torch_stats import activation_stats, attention_summary, feature_maps, select_units
+from neuralmap.adapters.torch_stats import (PendingStats, activation_stats, attention_tensors,
+                                           feature_maps_tensor, select_units, to_host)
 from neuralmap.protocol import Edge, Graph, LayerNode, LayerStats
 
 _ACTIVATIONS = {"ReLU", "GELU", "Tanh", "Sigmoid", "SiLU", "LeakyReLU", "ELU",
@@ -227,7 +228,10 @@ class GraphTracer:
         self._keep.clear()
 
 
-_SNAPSHOT_MAX_PARAMS = 50_000_000
+_SNAPSHOT_MAX_PARAMS = 50_000_000  # per layer
+_SNAPSHOT_BYTES = 2 << 30  # total host memory for weight snapshots (both buffers)
+_DIFF_CHUNK = 1 << 22
+_SNAP_SAMPLE = 1 << 18  # per parameter: larger tensors are snapshotted on a fixed odd-stride subsample
 _ATTN_ATTRS = ("last_attn", "attn_weights")
 
 
@@ -244,18 +248,99 @@ def _attn_weights(module, output):
     return None
 
 
+class _Snapshot:
+    """Host copies of a layer's weights for update_ratio: ``prev`` (taken at ``step``) and a
+    ``spare`` buffer set that receives the current weights, then the two are swapped.
+    ``ready`` is clear while an update job still owns the buffers."""
+    __slots__ = ("step", "prev", "spare", "ready", "scale")
+
+    def __init__(self):
+        self.step: int | None = None
+        self.prev: list[torch.Tensor] | None = None
+        self.spare: list[torch.Tensor] | None = None
+        self.ready = threading.Event()
+        self.ready.set()
+        self.scale: list[float] = []  # numel / sampled elements, per parameter
+
+
+class UpdateJob:
+    """Finishes update_ratio for one collect(): waits for the snapshot copies, computes
+    ||W - W_prev|| on the host and fills ``LayerStats.update_ratio``. Safe to call off the
+    training thread (torch CPU kernels release the GIL); idempotent."""
+
+    def __init__(self, items, events):
+        self._items = items  # (LayerStats, _Snapshot, step, had_backward)
+        self._events = events
+        self._done = False
+
+    def __call__(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        try:
+            for ev in self._events:
+                ev.synchronize()
+        except Exception:
+            log.warning("neuralmap: waiting for weight snapshots failed", exc_info=True)
+        for st, snap, now, backward in self._items:
+            try:
+                d_sq, prev = _finish_snapshot(snap, now, backward)
+                if d_sq is not None and prev is not None and st.weight_norm:
+                    st.update_ratio = math.sqrt(d_sq) / (st.weight_norm * max(1, now - prev))
+            except Exception:
+                log.warning("neuralmap: update ratio failed", exc_info=True)
+            finally:
+                snap.ready.set()
+
+
+def _finish_snapshot(snap: _Snapshot, now: int, want_diff: bool) -> tuple[float | None, int | None]:
+    """(||W - W_prev||^2 computed on the host in chunks, previous snapshot step); swaps buffers."""
+    d_sq, prev_step = None, snap.step
+    cur, prev = snap.spare, snap.prev
+    if want_diff and prev is not None and all(a.shape == b.shape for a, b in zip(cur, prev)):
+        acc = 0.0
+        with torch.no_grad():
+            for a, b, scale in zip(cur, prev, snap.scale):
+                a, b = a.reshape(-1), b.reshape(-1)
+                for i in range(0, a.numel(), _DIFF_CHUNK):
+                    d = a[i:i + _DIFF_CHUNK].float() - b[i:i + _DIFF_CHUNK].float()
+                    acc += scale * float(torch.dot(d, d))
+        d_sq = acc
+    snap.prev, snap.spare, snap.step = cur, prev, now
+    return d_sq, prev_step
+
+
+def _snap_view(p: torch.Tensor) -> torch.Tensor:
+    """Flat weights, or a fixed odd-stride subsample of at most _SNAP_SAMPLE elements (a view, so
+    no full-size temporary; an odd stride avoids aligning with row lengths)."""
+    flat = p.detach().reshape(-1)
+    n = flat.numel()
+    if n <= _SNAP_SAMPLE:
+        return flat
+    stride = -(-n // _SNAP_SAMPLE) | 1
+    return flat[::stride]
+
+
+def _grad_values(g: torch.Tensor) -> torch.Tensor:
+    return g.coalesce().values() if g.is_sparse else g
+
+
 class TorchAdapter:
     """Hooks a model for a whole training run.
 
     The first forward pass is traced into ``graph``. While ``active`` is True, forward hooks
-    compute activation statistics and parameter hooks accumulate squared gradient norms;
-    otherwise every hook returns on its first line. ``collect()`` drains the pending buffers.
+    compute activation statistics (left on the device until collect()) and parameter hooks note
+    that a backward pass happened; otherwise every hook returns on its first line.
+    ``collect()`` reads gradients from ``p.grad`` (already accumulated, unscaled by GradScaler and
+    all-reduced when called after the optimizer step), moves everything to the host in one
+    transfer per device and drains the pending buffers.
     """
 
-    def __init__(self, model, max_units: int = 128):
+    def __init__(self, model, max_units: int = 128, snapshot_bytes: int = _SNAPSHOT_BYTES):
         self.model = model
         self.max_units = max_units
         self.graph: Graph | None = None
+        self.graph_version = 0  # bumped whenever node meta changes after the graph was built
         self.active = True
         self._tracer = GraphTracer(model, max_units)
         self._tracer.attach()
@@ -264,11 +349,15 @@ class TorchAdapter:
         self._lock = threading.Lock()  # grad hooks may run on autograd worker threads
         self._info: dict[str, tuple[str, list[int], str | None]] = {}  # kind, sampled, saturating
         self._edges: dict[str, list[float]] = {}  # histogram edges, fixed after first frame
-        self._pending: dict[str, LayerStats] = {}
+        self._pending: dict[str, PendingStats] = {}
         self._per_sample: dict[str, torch.Tensor] = {}
-        self._grad_sq: dict[str, torch.Tensor] = {}
+        self._grad_sq: dict[str, torch.Tensor] = {}  # hook sums; a key = backward ran while active
         self._failed: set[str] = set()
-        self._snap: dict[str, tuple[int, list[torch.Tensor]]] = {}  # name -> (step, weights)
+        self._snap: dict[str, _Snapshot] = {}
+        self._no_snap: set[str] = set()  # layers over the snapshot limits
+        self._snapshot_bytes = snapshot_bytes
+        self._snap_used = 0
+        self._job: UpdateJob | None = None
         self._collects = 0
         self._params = {name: list(mod.parameters()) for name, mod in self.modules.items()}
         for name, mod in self.modules.items():
@@ -297,8 +386,9 @@ class TorchAdapter:
 
     def _mark_unsupported(self, name: str) -> None:
         for n in self.graph.nodes if self.graph is not None else ():
-            if n.id == name:
+            if n.id == name and not n.meta.get("unsupported"):
                 n.meta["unsupported"] = True
+                self.graph_version += 1
 
     def _layer_info(self, name, module, act):
         info = self._info.get(name)
@@ -317,15 +407,15 @@ class TorchAdapter:
                 if act is None:
                     return
                 kind, sampled, sat = self._layer_info(name, module, act)
-                st, edges, ps = activation_stats(act, kind, sampled, self._edges.get(name), sat)
+                pend, edges, ps = activation_stats(act, kind, sampled, self._edges.get(name), sat)
                 self._edges[name] = edges
                 if kind == "conv" and act.ndim == 4:
-                    st.feature_maps = feature_maps(act, sampled)
+                    pend.feature_maps = feature_maps_tensor(act, sampled)
                 elif kind == "attention":
                     w = _attn_weights(module, output)
                     if w is not None:
-                        st.attn = attention_summary(w)
-                self._pending[name] = st
+                        pend.attn = attention_tensors(w)
+                self._pending[name] = pend
                 self._per_sample[name] = ps
             except Exception:
                 self._fail(name)
@@ -336,10 +426,12 @@ class TorchAdapter:
             return
         try:
             if self._tracer.done():
-                self.graph = self._tracer.build()
+                graph = self._tracer.build()
                 self._tracer.detach()
-                for name in self._failed:
-                    self._mark_unsupported(name)
+                for n in graph.nodes:
+                    if n.id in self._failed:
+                        n.meta["unsupported"] = True
+                self.graph = graph
         except Exception:
             log.warning("neuralmap: building the layer graph failed", exc_info=True)
 
@@ -348,7 +440,7 @@ class TorchAdapter:
             if not self.active:
                 return None
             try:
-                sq = grad.detach().float().pow(2).sum()
+                sq = _grad_values(grad.detach()).float().pow(2).sum()
                 with self._lock:
                     for n in names:
                         prev = self._grad_sq.get(n)
@@ -360,53 +452,61 @@ class TorchAdapter:
         return hook
 
     # ---- collection ----------------------------------------------------------------------
-    def _norm_row(self, name: str, grad_sq: dict, now: int):
-        """Device tensor [w_sq, g_sq, d_sq] (NaN when missing) and the previous snapshot step.
-        Refreshes the weight snapshot used for update_ratio (buffers reused in place)."""
-        params = self._params.get(name)
-        if not params:
-            return None, None
+    @staticmethod
+    def _norm_row(params, hook_sq) -> torch.Tensor:
+        """Device tensor [||W||^2, ||p.grad||^2, hook-summed ||g||^2] with NaN when missing."""
         f32 = torch.float32
         w_sq = torch.stack([torch.linalg.vector_norm(p.detach(), dtype=f32) for p in params]).pow(2).sum()
         dev = w_sq.device
         nan = torch.full((), float("nan"), device=dev)
+        grads = [_grad_values(p.grad.detach()) for p in params if p.grad is not None]
+        g_sq = (torch.stack([torch.linalg.vector_norm(g, dtype=f32).to(dev) for g in grads]).pow(2).sum()
+                if grads else nan)
+        return torch.stack([w_sq, g_sq, nan if hook_sq is None else hook_sq.to(dev)])
+
+    def _start_snapshot(self, name: str, params, events: list) -> _Snapshot | None:
+        """Start a non-blocking copy of the layer's weights (subsampled when large) into a host
+        buffer (pinned for CUDA; an event marks completion, so the training thread never waits
+        for it). None when over the limits or while the previous update job owns the buffers."""
         snap = self._snap.get(name)
-        d_sq = nan
-        if snap is not None and any(q.shape != p.shape or q.device != p.device for p, q in zip(params, snap[1])):
-            snap = None  # model moved/reshaped since the snapshot: start over
-        if snap is not None:
-            d_sq = torch.stack([torch.linalg.vector_norm(p.detach() - q, dtype=f32).to(dev)
-                                for p, q in zip(params, snap[1])]).pow(2).sum()
-            for p, q in zip(params, snap[1]):
-                q.copy_(p.detach())
-            self._snap[name] = (now, snap[1])
-        elif sum(p.numel() for p in params) <= _SNAPSHOT_MAX_PARAMS:
-            self._snap[name] = (now, [p.detach().clone() for p in params])
-        g = grad_sq.get(name)
-        row = torch.stack([w_sq, nan if g is None else g.to(dev), d_sq])
-        return row, (snap[0] if snap is not None else None)
+        if snap is None:
+            if name in self._no_snap:
+                return None
+            numel = sum(p.numel() for p in params)
+            nbytes = 2 * sum(_snap_view(p).numel() * p.element_size() for p in params)
+            if numel > _SNAPSHOT_MAX_PARAMS or self._snap_used + nbytes > self._snapshot_bytes:
+                self._no_snap.add(name)
+                return None
+            self._snap_used += nbytes
+            snap = self._snap[name] = _Snapshot()
+        if not snap.ready.is_set():  # previous update job still running: skip this step
+            return None
+        views = [_snap_view(p) for p in params]
+        if snap.spare is None or any(b.shape != v.shape or b.dtype != v.dtype for b, v in zip(snap.spare, views)):
+            snap.spare = [torch.empty(v.shape, dtype=v.dtype, pin_memory=v.is_cuda) for v in views]
+            snap.scale = [p.numel() / max(1, v.numel()) for p, v in zip(params, views)]
+        cuda_devs = set()
+        for b, p in zip(snap.spare, views):
+            # current stream, so later kernels (the optimizer step) are ordered after the read
+            b.copy_(p, non_blocking=p.is_cuda)
+            if p.is_cuda:
+                cuda_devs.add(p.device)
+        for dev in cuda_devs:  # the update job waits on these before reading the buffers
+            ev = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream(dev))
+            events.append(ev)
+        snap.ready.clear()
+        return snap
 
-    @staticmethod
-    def _to_cpu(tensors: dict[str, torch.Tensor], concat_dim: int) -> dict[str, torch.Tensor]:
-        """Move many small tensors to CPU with one transfer (one sync) per device/shape group."""
-        groups: dict[tuple, list[str]] = {}
-        for name, t in tensors.items():
-            key = (t.device, t.ndim, tuple(s for i, s in enumerate(t.shape) if i != concat_dim))
-            groups.setdefault(key, []).append(name)
-        out = {}
-        for names in groups.values():
-            parts = [tensors[n].float() for n in names]
-            joined = torch.cat(parts, dim=concat_dim).cpu()
-            sizes = [t.shape[concat_dim] for t in parts]
-            out.update(zip(names, torch.split(joined, sizes, dim=concat_dim)))
-        return out
-
-    def collect(self, step: int | None = None) -> tuple[dict[str, LayerStats], dict[str, torch.Tensor]]:
+    def collect(self, step: int | None = None, defer_updates: bool = False
+                ) -> tuple[dict[str, LayerStats], dict[str, torch.Tensor]]:
         """Stats for layers seen this active step (grad/weight norms and update ratio filled) and
         per-sample (B, n_sampled) CPU tensors for top-k. Clears the pending buffers.
 
+        grad_norm and update_ratio are None for layers that saw no backward pass while active.
         ``step`` (the training step) normalises update_ratio by the steps since the previous
-        weight snapshot; without it, collect() calls are counted instead."""
+        weight snapshot; without it, collect() calls are counted instead. With
+        ``defer_updates=True`` update_ratio is left for ``take_update_job()()`` to fill later."""
         pending, per_sample = self._pending, self._per_sample
         self._pending, self._per_sample = {}, {}
         with self._lock:
@@ -414,34 +514,70 @@ class TorchAdapter:
         self._collects += 1
         now = step if step is not None else self._collects
         ids = {n.id for n in self.graph.nodes} if self.graph is not None else None
-        stats: dict[str, LayerStats] = {}
-        rows: dict[str, torch.Tensor] = {}
-        snap_steps: dict[str, int | None] = {}
+        transfer: list[torch.Tensor] = []
+        plan: dict[str, dict] = {}
+        events: list = []
         with torch.no_grad():
-            for name, st in pending.items():
+            for name, pend in pending.items():
                 if ids is not None and name not in ids:
                     continue
                 try:
-                    row, snap_steps[name] = self._norm_row(name, grad_sq, now)
+                    entry = {"pend": pend, "at": len(transfer)}
+                    tensors = pend.tensors()
+                    params = self._params.get(name) or []
+                    row = self._norm_row(params, grad_sq.get(name)) if params else None
+                    transfer.extend(tensors)
                     if row is not None:
-                        rows[name] = row[None]
-                    stats[name] = st
+                        entry["row"] = len(transfer)
+                        transfer.append(row)
+                    if name in per_sample:
+                        entry["ps"] = len(transfer)
+                        transfer.append(per_sample[name])
+                    plan[name] = entry
                 except Exception:
                     self._fail(name)
             try:
-                values = {k: v[0].tolist() for k, v in self._to_cpu(rows, 0).items()}
-                per = self._to_cpu({k: per_sample[k] for k in stats if k in per_sample}, 1)
+                host = to_host(transfer)
             except Exception:
                 log.warning("neuralmap: moving statistics to the host failed", exc_info=True)
                 return {}, {}
-        for name, (w_sq, g_sq, d_sq) in values.items():
-            st = stats[name]
-            st.weight_norm = math.sqrt(w_sq) if math.isfinite(w_sq) else None
-            st.grad_norm = math.sqrt(g_sq) if math.isfinite(g_sq) else None
-            prev = snap_steps.get(name)
-            if prev is not None and math.isfinite(d_sq) and st.weight_norm:
-                st.update_ratio = math.sqrt(d_sq) / (st.weight_norm * max(1, now - prev))
+        stats: dict[str, LayerStats] = {}
+        per: dict[str, torch.Tensor] = {}
+        jobs = []
+        for name, e in plan.items():
+            try:
+                pend, at = e["pend"], e["at"]
+                st = pend.materialise(host[at:at + len(pend.tensors())])
+                if not isinstance(st, LayerStats):
+                    raise TypeError(f"statistics for {name!r} are {type(st).__name__}, not LayerStats")
+                backward = name in grad_sq
+                if "row" in e:
+                    w_sq, g_sq, h_sq = host[e["row"]].tolist()
+                    st.weight_norm = math.sqrt(w_sq) if math.isfinite(w_sq) else None
+                    if backward:
+                        # p.grad missing, or zeroed before collect(): fall back to the hook sum
+                        if not math.isfinite(g_sq) or (g_sq == 0 and math.isfinite(h_sq) and h_sq > 0):
+                            g_sq = h_sq
+                        st.grad_norm = math.sqrt(g_sq) if math.isfinite(g_sq) else None
+                    snap = self._start_snapshot(name, self._params[name], events)
+                    if snap is not None:
+                        jobs.append((st, snap, now, backward))
+                stats[name] = st
+                if "ps" in e:
+                    per[name] = host[e["ps"]]
+            except Exception:
+                self._fail(name)
+        job = UpdateJob(jobs, events)
+        if defer_updates:
+            self._job = job
+        else:
+            job()
         return stats, per
+
+    def take_update_job(self) -> UpdateJob | None:
+        """The deferred update_ratio job of the last collect(defer_updates=True)."""
+        job, self._job = self._job, None
+        return job
 
     def close(self) -> None:
         for h in self._handles:
@@ -449,6 +585,7 @@ class TorchAdapter:
         self._handles.clear()
         self._tracer.detach()
         self._snap.clear()
+        self._snap_used = 0
         self._pending.clear()
         self._per_sample.clear()
         with self._lock:

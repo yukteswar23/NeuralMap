@@ -8,7 +8,7 @@ import math
 import statistics
 from collections import Counter, deque
 
-from .protocol import Alert, Frame, Graph
+from .protocol import Alert, Frame, Graph, LayerStats
 
 
 def _finite(x) -> bool:
@@ -49,9 +49,10 @@ class Analyzer:
     def update(self, frame: Frame) -> list[Alert]:
         out: list[Alert] = []
         k = self.dead_k
-        grads = [s.grad_norm for s in frame.layers.values() if _finite(s.grad_norm)]
+        layers = {lid: s for lid, s in frame.layers.items() if isinstance(s, LayerStats)}  # defensive
+        grads = [s.grad_norm for s in layers.values() if _finite(s.grad_norm)]
         median = statistics.median(grads) if len(grads) >= 3 else None
-        for lid, s in frame.layers.items():
+        for lid, s in layers.items():
             self._last[lid] = s
             dead_n = self._bump(self._dead_run, lid, s.dead_frac > 0.5)
             sat_n = self._bump(self._sat_run, lid, s.sat_frac > 0.5)
@@ -119,7 +120,7 @@ class Analyzer:
         out: dict[str, dict] = {}
         for lid in self._order:
             s = self._last.get(lid)
-            if s is None:
+            if not isinstance(s, LayerStats):
                 continue
             kind = self._kind[lid]
             if (lid, "dead") in self._active:

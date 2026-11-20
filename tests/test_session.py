@@ -1,4 +1,4 @@
-import json, torch, torch.nn as nn
+import json, pytest, torch, torch.nn as nn
 import neuralmap
 from neuralmap.recorder import RunReader
 
@@ -57,9 +57,14 @@ def test_serve_live(tmp_path):
         opt = torch.optim.SGD(m.parameters(), lr=0.1)
         for _ in range(train_steps):
             opt.zero_grad(); loss = m(torch.randn(2,1,8,8)).sum(); loss.backward(); opt.step(); s.step(loss=loss)
-        import time; time.sleep(0.5)
+        import time
         base = s.url.split("?")[0].rstrip("/")
-        frames = json.loads(urllib.request.urlopen(base + "/api/frames", timeout=5).read())
+        deadline = time.monotonic() + 10
+        while True:  # the background writer publishes asynchronously
+            frames = json.loads(urllib.request.urlopen(base + "/api/frames", timeout=5).read())
+            if len(frames) >= 3 or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
         assert len(frames) == 3
     finally:
         s.close()
@@ -129,3 +134,194 @@ def test_sample_reprs():
     assert sample_reprs(torch.randn(4, 5), [1]) == {}          # 1-d float samples: no representation
     assert sample_reprs(torch.arange(200).reshape(2, 100), [1])[1] == list(range(100, 164))
     assert sample_reprs(torch.arange(6).reshape(2, 3), [0], decode=lambda x: "tok" + str(int(x[0]))) == {0: "tok0"}
+
+
+# --- review fixes ---
+
+def _grad_norm(m, attr):
+    return float(torch.cat([p.grad.reshape(-1) for p in getattr(m, attr).parameters()]).norm())
+
+
+def test_grad_norm_reads_accumulated_grads(tmp_path):
+    m = Net(); s = neuralmap.watch(m, every=1, run_dir=tmp_path / "acc", serve=False)
+    opt = torch.optim.SGD(m.parameters(), lr=0.1)
+    opt.zero_grad()
+    for _ in range(2):  # two micro-batches accumulate into p.grad
+        m(torch.randn(4, 1, 8, 8)).pow(2).mean().backward()
+    expected = _grad_norm(m, "fc")      # ||g1 + g2||
+    opt.step(); s.step(loss=1.0); s.close()
+    fc = RunReader(tmp_path / "acc").get_frames()[0]["layers"]["fc"]
+    assert abs(fc["grad_norm"] - expected) < 1e-4 * expected
+
+
+def test_grad_norm_is_unscaled_after_gradscaler_style_unscale(tmp_path):
+    m = Net(); s = neuralmap.watch(m, every=1, run_dir=tmp_path / "sc", serve=False)
+    opt = torch.optim.SGD(m.parameters(), lr=0.1)
+    scale = 1024.0
+    (m(torch.randn(4, 1, 8, 8)).pow(2).mean() * scale).backward()
+    for p in m.parameters():  # what GradScaler.unscale_/step does before the update
+        p.grad.div_(scale)
+    expected = _grad_norm(m, "fc")
+    opt.step(); s.step(loss=1.0); s.close()
+    fc = RunReader(tmp_path / "sc").get_frames()[0]["layers"]["fc"]
+    assert abs(fc["grad_norm"] - expected) < 1e-4 * expected
+
+
+def test_grad_norm_falls_back_to_hooks_when_grads_zeroed_before_step(tmp_path):
+    m = Net(); s = neuralmap.watch(m, every=1, run_dir=tmp_path / "z", serve=False)
+    opt = torch.optim.SGD(m.parameters(), lr=0.1)
+    m(torch.randn(4, 1, 8, 8)).pow(2).mean().backward()
+    expected = _grad_norm(m, "fc")
+    opt.step(); opt.zero_grad(); s.step(loss=1.0); s.close()
+    fc = RunReader(tmp_path / "z").get_frames()[0]["layers"]["fc"]
+    assert abs(fc["grad_norm"] - expected) < 1e-4 * expected
+
+
+def test_no_update_ratio_without_gradient(tmp_path):
+    m = Net(); s = neuralmap.watch(m, every=1, run_dir=tmp_path / "ng", serve=False)
+    opt = torch.optim.SGD(m.parameters(), lr=0.1)
+    m(torch.randn(4, 1, 8, 8)).sum().backward(); opt.step(); s.step()
+    with torch.no_grad():
+        m(torch.randn(4, 1, 8, 8))
+    s.step(); s.close()
+    fc = RunReader(tmp_path / "ng").get_frames()[1]["layers"]["fc"]
+    assert fc["grad_norm"] is None and fc["update_ratio"] is None
+
+
+def test_snapshots_on_host_and_capped(tmp_path):
+    from neuralmap.adapters.torch_adapter import TorchAdapter
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    m = Net().to(dev)
+    fc_bytes = sum(p.numel() * p.element_size() for p in m.fc.parameters())
+    ad = TorchAdapter(m, snapshot_bytes=2 * fc_bytes)  # room for exactly one layer (two buffers)
+    opt = torch.optim.SGD(m.parameters(), lr=0.1)
+    for step in range(2):
+        opt.zero_grad(); m(torch.randn(4, 1, 8, 8, device=dev)).sum().backward(); opt.step()
+        stats, _ = ad.collect(step=step)
+    ad.close()
+    assert stats["c"].update_ratio is not None and stats["c"].update_ratio > 0  # first layer fits
+    assert stats["fc"].update_ratio is None                                      # over the cap
+    m2 = Net().to(dev); ad2 = TorchAdapter(m2)
+    m2(torch.randn(2, 1, 8, 8, device=dev)).sum().backward(); ad2.collect(step=0)
+    for b in ad2._snap["fc"].prev:
+        assert b.device.type == "cpu" and b.is_pinned() == (dev == "cuda")
+    ad2.close()
+
+
+def test_graph_reemitted_when_layer_becomes_unsupported(tmp_path, monkeypatch):
+    import neuralmap.adapters.torch_adapter as ta
+    m = Net(); s = neuralmap.watch(m, every=1, run_dir=tmp_path / "re", serve=False)
+    x = torch.randn(2, 1, 8, 8)
+    m(x).sum().backward(); s.step()
+    monkeypatch.setattr(ta, "feature_maps_tensor", lambda *a, **k: 1/0)  # conv layer starts failing
+    m(x).sum().backward(); s.step(); s.close()
+    nodes = {n["id"]: n for n in RunReader(tmp_path / "re").get_graph()["nodes"]}
+    assert nodes["c"]["meta"].get("unsupported") and not nodes["fc"]["meta"].get("unsupported")
+
+
+def test_exit_without_close_flushes(tmp_path):
+    import subprocess, sys, textwrap
+    run = tmp_path / "exit"
+    script = textwrap.dedent(f"""
+        import torch, torch.nn as nn, neuralmap
+        m = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 2))
+        s = neuralmap.watch(m, every=1, run_dir={str(run)!r}, serve=False)
+        opt = torch.optim.SGD(m.parameters(), lr=0.1)
+        for _ in range(3):
+            opt.zero_grad(); m(torch.randn(5, 4)).sum().backward(); opt.step(); s.step(loss=1.0)
+        raise SystemExit(3)  # no close()
+    """)
+    r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 3, r.stderr
+    rd = RunReader(run)
+    assert len(rd.get_frames()) == 3 and (run / "roles.json").exists() and rd.get_roles()
+
+
+def test_close_never_masks_user_exception(tmp_path):
+    m = Net()
+    with pytest.raises(KeyError):
+        with neuralmap.watch(m, every=1, run_dir=tmp_path / "x", serve=False) as s:
+            s.adapter.close = lambda: 1/0  # teardown failure is logged, not raised
+            raise KeyError("user")
+    assert s.recorder._frames.closed  # later teardown steps still ran
+
+
+def test_cnn_with_pool_and_batchnorm_fully_supported(tmp_path):
+    class C(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.c = nn.Conv2d(1, 6, 3, padding=1); self.bn = nn.BatchNorm2d(6); self.r = nn.ReLU()
+            self.p = nn.MaxPool2d(2); self.fc = nn.Linear(6 * 4 * 4, 3)
+        def forward(self, x): return self.fc(torch.flatten(self.p(self.r(self.bn(self.c(x)))), 1))
+    m = C(); s = neuralmap.watch(m, every=1, run_dir=tmp_path / "cnn", serve=False)
+    train(s, m, steps=2)
+    rd = RunReader(tmp_path / "cnn")
+    nodes = {n["id"]: n for n in rd.get_graph()["nodes"]}
+    assert not any(n["meta"].get("unsupported") for n in nodes.values())
+    assert all(nodes[k]["n_units"] == 6 for k in ("c", "bn", "r", "p"))
+    last = rd.get_frames()[-1]["layers"]
+    assert set(last) == set(nodes) and all(len(last[k]["unit_act"]) == 6 for k in ("bn", "r", "p"))
+
+
+def test_one_failing_layer_keeps_others_and_roles(tmp_path, monkeypatch, caplog):
+    import neuralmap.adapters.torch_adapter as ta
+    from neuralmap.adapters.torch_stats import PendingStats
+    real = PendingStats.materialise
+    def flaky(self, host=None):
+        if len(host[0]) == 5 + 32 + 3:  # the "fc" layer (3 units): fail while materialising
+            raise RuntimeError("boom")
+        return real(self, host)
+    monkeypatch.setattr(PendingStats, "materialise", flaky)
+    m = Net(); s = neuralmap.watch(m, every=1, run_dir=tmp_path / "one", serve=False)
+    with caplog.at_level("WARNING", logger="neuralmap"):
+        train(s, m, steps=3)
+    rd = RunReader(tmp_path / "one")
+    frames = rd.get_frames()
+    assert len(frames) == 3 and all(set(f["layers"]) == {"c", "r"} for f in frames)
+    roles = rd.get_roles()
+    assert set(roles) == {"c", "r"} and roles["c"]["role"]
+    assert rd.get_graph()["nodes"][2]["meta"].get("unsupported")
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("'fc'" in m and "unsupported" in m for m in msgs)
+    assert not any("sampling step" in m or "top-k/roles" in m for m in msgs)
+
+
+def test_update_ratio_estimate_for_large_layer(tmp_path):
+    from neuralmap.adapters.torch_adapter import TorchAdapter
+    torch.manual_seed(0)
+    m = nn.Sequential(nn.Linear(1024, 1024))  # 1M weights > per-parameter snapshot sample
+    ad = TorchAdapter(m)
+    w0 = m[0].weight.detach().clone(); b0 = m[0].bias.detach().clone()
+    for step, scale in ((0, 0.0), (1, 1e-3)):
+        m(torch.randn(2, 1024)).sum().backward()
+        with torch.no_grad():
+            m[0].weight.add_(torch.randn_like(m[0].weight) * scale)
+        stats, _ = ad.collect(step=step)
+    ad.close()
+    W = torch.cat([m[0].weight.reshape(-1), m[0].bias])
+    exact = float(torch.cat([(m[0].weight - w0).reshape(-1), m[0].bias - b0]).norm() / W.norm())
+    assert abs(stats["0"].update_ratio - exact) < 0.02 * exact
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_cuda_cnn_sampled_steps(tmp_path):
+    class C(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.c = nn.Conv2d(1, 8, 3, padding=1); self.bn = nn.BatchNorm2d(8); self.r = nn.ReLU()
+            self.p = nn.MaxPool2d(2); self.fc = nn.Linear(8 * 4 * 4, 3)
+        def forward(self, x): return self.fc(torch.flatten(self.p(self.r(self.bn(self.c(x)))), 1))
+    m = C().cuda(); s = neuralmap.watch(m, every=2, run_dir=tmp_path / "cuda", serve=False)
+    opt = torch.optim.SGD(m.parameters(), lr=0.1)
+    for _ in range(8):
+        x = torch.randn(8, 1, 8, 8, device="cuda"); y = torch.randint(0, 3, (8,), device="cuda")
+        opt.zero_grad(); loss = nn.functional.cross_entropy(m(x), y); loss.backward(); opt.step()
+        s.step(loss=loss, inputs=x)
+    s.close()
+    rd = RunReader(tmp_path / "cuda")
+    assert not any(n["meta"].get("unsupported") for n in rd.get_graph()["nodes"])
+    frames = rd.get_frames()
+    assert [f["step"] for f in frames] == [0, 2, 4, 6]
+    last = frames[-1]["layers"]
+    assert last["fc"]["grad_norm"] > 0 and last["c"]["update_ratio"] > 0 and len(last["c"]["feature_maps"]) == 8
+    assert rd.get_topk()["fc"] and rd.get_roles()["fc"]["role"]

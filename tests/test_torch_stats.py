@@ -1,7 +1,14 @@
 import math, torch
 from neuralmap.adapters.torch_stats import (select_units, per_sample_units, flat_values,
-    init_hist_edges, histogram, activation_stats, feature_maps, attention_summary)
+    init_hist_edges, histogram, activation_stats as _activation_stats, feature_maps, attention_summary,
+    feature_maps_tensor, attention_tensors, to_host)
 from neuralmap.protocol import decode_u8_16x16
+
+
+def activation_stats(*a, **k):
+    """activation_stats with its device-side PendingStats materialised to LayerStats."""
+    pending, edges, ps = _activation_stats(*a, **k)
+    return pending.materialise(), edges, ps
 
 def test_select_units():
     assert select_units(5) == [0,1,2,3,4]
@@ -89,3 +96,16 @@ def test_neg_inf_skipped_by_stride_3d():
     a[0, 1, 0] = float("-inf")     # flat index 1, skipped; amax ignores -inf
     st, _, _ = activation_stats(a, "linear", [0], None)
     assert st.nonfinite
+
+
+def test_pending_stats_materialise_from_one_transfer():
+    a = torch.randn(4, 3, 8, 8)
+    w = torch.softmax(torch.randn(2, 2, 5, 5), -1)
+    p, _, _ = _activation_stats(a, "conv", [0, 1, 2], None)
+    p.feature_maps = feature_maps_tensor(a, [0, 1, 2])
+    p.attn = attention_tensors(w)
+    assert isinstance(p.packed, torch.Tensor)
+    st = p.materialise(to_host(p.tensors()))
+    assert sum(st.act_hist) == 4 * 3 * 64 and len(st.unit_act) == 3
+    assert st.feature_maps == feature_maps(a, [0, 1, 2])
+    assert st.attn == attention_summary(w)

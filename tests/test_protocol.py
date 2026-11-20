@@ -1,7 +1,7 @@
 import json, math
 import numpy as np
 from neuralmap.protocol import (LayerNode, Edge, Graph, LayerStats, Alert, Frame,
-    to_dict, graph_from_dict, frame_from_dict, clean, encode_u8_16x16, decode_u8_16x16)
+    to_dict, frame_to_dict, graph_from_dict, frame_from_dict, clean, encode_u8_16x16, decode_u8_16x16)
 
 def _graph():
     n = LayerNode(id="fc1", kind="linear", label="Linear(4→8)", in_shape=[2,4], out_shape=[2,8],
@@ -27,6 +27,7 @@ def test_frame_roundtrip_and_nonfinite_to_null():
     assert isinstance(d2["layers"]["fc1"]["grad_norm"], float)
     f2 = frame_from_dict(d2)
     assert f2.alerts[0].kind == "dead" and f2.layers["fc1"].act_std == 1.0
+    assert frame_to_dict(f) == d
 
 def test_clean_nested():
     assert clean({"a": (1, float("-inf"), [np.int64(3)])}) == {"a": [1, None, [3]]}

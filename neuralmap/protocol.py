@@ -96,6 +96,13 @@ def to_dict(obj) -> dict:
     return clean(dataclasses.asdict(obj))
 
 
+def frame_to_dict(frame: Frame) -> dict:
+    """Same result as to_dict(frame), several times faster (no recursive dataclass deep copy)."""
+    return clean({"step": frame.step, "t": frame.t, "loss": frame.loss,
+                  "layers": {k: vars(s) for k, s in frame.layers.items()},
+                  "alerts": [vars(a) for a in frame.alerts]})
+
+
 def _build(cls, d: dict, **overrides):
     names = {f.name for f in dataclasses.fields(cls)}
     kw = {k: v for k, v in d.items() if k in names}
