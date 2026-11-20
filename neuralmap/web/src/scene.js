@@ -7,6 +7,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { Pass } from 'three/addons/postprocessing/Pass.js';
 import { C, CSS, FONT } from './theme.js';
 
 const ISO_DIR = new THREE.Vector3(1, 0.82, 1).normalize();
@@ -19,9 +20,36 @@ const LABEL_PX = 9;           // on-screen height (CSS px) of ruler label sprite
 const PIP_FRACTION = 0.3;     // PiP width as a fraction of the viewport width
 const PIP_ASPECT = 4 / 3;
 const PIP_BG = C.bg;
+export const LABEL_LAYER = 1;     // text sprites live on this camera layer and are drawn after bloom
+
+/** Draws only LABEL_LAYER objects on top of the bloomed image, so text stays crisp (no glow). */
+class LabelPass extends Pass {
+  constructor(scene, camera) {
+    super();
+    this.scene = scene;
+    this.camera = camera;
+    this.needsSwap = false;
+  }
+  render(renderer, writeBuffer, readBuffer) {
+    const auto = renderer.autoClear;
+    const mask = this.camera.layers.mask;
+    renderer.autoClear = false;
+    this.camera.layers.set(LABEL_LAYER);
+    renderer.setRenderTarget(this.renderToScreen ? null : readBuffer);
+    renderer.render(this.scene, this.camera);
+    this.camera.layers.mask = mask;
+    renderer.autoClear = auto;
+  }
+}
+
 const easeInOut = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
 
-/** Crisp monospace text as a camera-facing sprite. height = world units of the cap height box. */
+/**
+ * Crisp monospace text as a camera-facing sprite.
+ * `height` = initial world height of the whole sprite quad (texture incl. padding), not of the glyphs.
+ * `sprite.userData.capRatio` = quad height / cap height, so a caller wanting glyph cap height H sets
+ * scale.y = H * capRatio (AtlasScene does this for zoom-independent labels).
+ */
 export function textSprite(text, { color = CSS.dim, height = 0.5, weight = 400, align = 'center' } = {}) {
   const px = 64;
   const pad = Math.round(px * 0.3);           // room for bold overhang, ascenders and descenders
@@ -158,6 +186,7 @@ export class AtlasScene {
     composer.addPass(pass);
     const bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), b.strength, b.radius, b.threshold);
     composer.addPass(bloom);
+    if (camera === this.camera) composer.addPass(new LabelPass(this.scene, camera));   // no labels in the PiP
     composer.addPass(new OutputPass());
     composer.bloom = bloom;
     return composer;
@@ -192,7 +221,17 @@ export class AtlasScene {
     object3d.userData.layerId = id;
     for (const p of pickables) p.userData.layerId = id;
     this.world.add(object3d);
-    this.layers.set(id, { object: object3d, pickables, unitAt, dispose });
+    // sprites flagged userData.screenPx keep a constant on-screen size (and are hidden in the PiP)
+    const labels = [];
+    object3d.traverse((o) => {
+      if (o.isSprite && o.userData.screenPx) {
+        o.layers.set(LABEL_LAYER);
+        labels.push(o);
+        this._labels.push({ sprite: o, aspect: o.userData.aspect ?? o.scale.x / o.scale.y, px: o.userData.screenPx, layer: id });
+      }
+    });
+    this._labelKey = '';
+    this.layers.set(id, { object: object3d, pickables, unitAt, dispose, labels });
     this._rebuildPickables();
   }
 
@@ -201,6 +240,7 @@ export class AtlasScene {
     if (!e) return;
     this.world.remove(e.object);
     this.layers.delete(id);
+    if (e.labels.length) this._labels = this._labels.filter((l) => l.layer !== id);
     const custom = e.dispose ?? e.object.userData.dispose;
     if (typeof custom === 'function') custom(); else disposeTree(e.object);
     this._rebuildPickables();
@@ -267,6 +307,7 @@ export class AtlasScene {
     this._applyFrustum();
     this._layoutPipFrame();
     this._labelKey = '';
+    if (this._pointer.inside) this._pointer.dirty = true;   // what is under the pointer moved: re-pick
   }
 
   /** PiP viewport in CSS pixels, origin bottom-left (WebGL convention). Cached; treat as read-only. */
@@ -330,7 +371,7 @@ export class AtlasScene {
   _buildStage() {
     disposeTree(this.stage);
     this.stage.clear();
-    this._labels = [];
+    this._labels = this._labels.filter((l) => l.layer !== null);   // keep glyph labels
     this._labelKey = '';
     const L = this.layout;
     const { bounds } = L;
@@ -405,8 +446,9 @@ export class AtlasScene {
       if (i % every === 0) {
         const s = textSprite(String(i).padStart(2, '0'), { color: CSS.dim, height: 0.8, align: 'left' });
         s.position.set(rx + 0.85, y, rz - 0.85);
+        s.layers.set(LABEL_LAYER);
         this.stage.add(s);
-        this._labels.push({ sprite: s, aspect: s.scale.x / s.scale.y, px: LABEL_PX });
+        this._labels.push({ sprite: s, aspect: s.scale.x / s.scale.y, px: LABEL_PX, layer: null });
       }
     });
     const rg = new THREE.BufferGeometry();
@@ -416,8 +458,9 @@ export class AtlasScene {
     })));
     const cap = textSprite('DEPTH', { color: CSS.dim, height: 0.7, align: 'left', weight: 700 });
     cap.position.set(rx + 0.85, top + 0.9, rz - 0.85);
+    cap.layers.set(LABEL_LAYER);
     this.stage.add(cap);
-    this._labels.push({ sprite: cap, aspect: cap.scale.x / cap.scale.y, px: LABEL_PX - 1 });
+    this._labels.push({ sprite: cap, aspect: cap.scale.x / cap.scale.y, px: LABEL_PX - 1, layer: null });
   }
 
   // DOM: PiP frame, hover tag ----------------------------------------------------------------------

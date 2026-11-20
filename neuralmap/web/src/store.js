@@ -3,7 +3,10 @@
 //   'frame'  detail: {frame, live}   ONE frame appended by addFrame() (live stream). Animations such as
 //                                    signal-flow pulses should react to this event only, when detail.live.
 //   'frames' detail: {added, total}  a bulk load / gap fill via setFrames(): no per-frame animation
-//   'cursor' detail: {cursor, frame, follow}
+//   'cursor' detail: {cursor, frame, follow, source}
+//            source: 'user' (setCursor: scrub / replay play), 'live' (followed a new live frame),
+//                    'bulk' (setFrames), 'replace' (the frame under the cursor was replaced),
+//                    'follow' (setFollow jumped to the newest frame)
 //   'select' detail: {layer, unit}
 //   'roles'  detail: {roles, topk}
 //
@@ -68,8 +71,8 @@ export class Store extends EventTarget {
     if (!r) return;
     this._trim();
     this._emit('frame', { frame: f, live: this.live });
-    if (this.follow || this.cursor < 0) this._moveCursor(this.frames.length - 1);
-    else if (r.index === this.cursor) this._moveCursor(this.cursor, true);   // current frame replaced
+    if (this.follow || this.cursor < 0) this._moveCursor(this.frames.length - 1, false, 'live');
+    else if (r.index === this.cursor) this._moveCursor(this.cursor, true, 'replace');   // current frame replaced
   }
 
   /** Bulk load (initial frames, gap fills). Emits one 'frames' event and at most one 'cursor'. */
@@ -85,8 +88,8 @@ export class Store extends EventTarget {
     if (!added) return;
     this._trim();
     this._emit('frames', { added, total: this.frames.length });
-    if (this.follow || this.cursor < 0) this._moveCursor(this.frames.length - 1, true);
-    else if (touchedCursor) this._moveCursor(this.cursor, true);
+    if (this.follow || this.cursor < 0) this._moveCursor(this.frames.length - 1, true, 'bulk');
+    else if (touchedCursor) this._moveCursor(this.cursor, true, 'bulk');
   }
 
   /** Insert keeping step order. Returns {index, replaced} or null for invalid input. */
@@ -183,18 +186,19 @@ export class Store extends EventTarget {
     if (!this.frames.length) return;
     const c = Math.max(0, Math.min(this.frames.length - 1, Math.round(i)));
     this.follow = this.live && c === this.frames.length - 1;
-    this._moveCursor(c, true);
+    this._moveCursor(c, true, 'user');
   }
 
   setFollow(on) {
     this.follow = !!on;
-    if (this.follow && this.frames.length) this._moveCursor(this.frames.length - 1, true);
+    if (this.follow && this.frames.length) this._moveCursor(this.frames.length - 1, true, 'follow');
   }
 
-  _moveCursor(c, force = false) {
+  _moveCursor(c, force = false, source = 'user') {
     if (c === this.cursor && !force) return;
+    const prev = this.cursor;
     this.cursor = c;
-    this._emit('cursor', { cursor: c, frame: this.current(), follow: this.follow });
+    this._emit('cursor', { cursor: c, prev, frame: this.current(), follow: this.follow, source });
   }
 
   select(layer, unit = null) {

@@ -6,7 +6,8 @@ const HEIGHT = {
   embedding: 0.6, linear: 0.8, conv: 1.0, attention: 1.2,
   norm: 0.12, activation: 0.3, pool: 0.5, other: 0.6,
 };
-const WIDE = new Set(['embedding', 'attention']);
+// embedding/attention get a wider footprint (brief); conv too, so its feature-map tiles stay legible
+const WIDE = new Set(['embedding', 'attention', 'conv']);
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 

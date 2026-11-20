@@ -127,3 +127,15 @@ test('a held history view stays live across a replace and an out-of-order insert
   assert.deepEqual(h.map((e) => e.v), [0, 10, 99, 40, 60, 80]);
   assert.deepEqual(h.map((e) => e.step), s.frames.map((f) => f.step));
 });
+
+test('cursor events carry their source so only single time steps animate', () => {
+  const s = new Store();
+  s.setMeta({}, true);
+  const ev = record(s);
+  s.setFrames([frame(0), frame(10)]);
+  s.addFrame(frame(20));
+  s.setCursor(1);
+  s.setFollow(true);
+  const cur = ev.filter(([t]) => t === 'cursor').map(([, d]) => [d.source, d.prev, d.cursor]);
+  assert.deepEqual(cur, [['bulk', -1, 1], ['live', 1, 2], ['user', 2, 1], ['follow', 1, 2]]);
+});

@@ -1,17 +1,22 @@
-// Entry point: wire DataClient -> Store -> AtlasScene. Layer visuals here are placeholders
-// (one outlined box per node); Task 11 replaces them with per-kind glyphs.
+// Entry point: wire DataClient -> Store -> AtlasScene, build one glyph per layer plus the signal flow,
+// and drive them from the store's cursor.
 
-import * as THREE from 'three';
 import { DataClient, HttpError } from './data.js';
 import { Store } from './store.js';
 import { computeLayout } from './layout.js';
 import { AtlasScene, fmtCount } from './scene.js';
-import { C, kindColor } from './theme.js';
+import { createGlyph } from './glyphs.js';
+import { SignalFlow } from './flow.js';
 
 const params = new URLSearchParams(location.search);
 const token = params.get('token');
 const runPath = params.get('run');
 const focusId = params.get('select');
+const startStep = params.has('step') ? Number(params.get('step')) : null;
+const autoplay = params.get('play') === '1';
+
+const PLAY_FPS = 8;                 // replay "play" advances the cursor at ~8 frames/s (brief)
+const ALERT_WINDOW = 5;             // an alert stays active for the 5 frames up to the cursor (brief)
 
 const $ = (id) => document.getElementById(id);
 const statusEl = $('status');
@@ -32,54 +37,35 @@ function setStatus(text, kind = 'info', detail = '') {
 }
 
 // readout in the status line once data flows (the full HUD arrives in Task 12)
-function setReadout(store, state) {
+function setReadout(store, state, playing) {
   const f = store.current();
-  const mode = store.live ? (state === 'live' ? 'LIVE' : state.toUpperCase()) : 'REPLAY';
+  const mode = store.live ? (state === 'live' ? 'LIVE' : state.toUpperCase()) : (playing ? 'PLAYING' : 'REPLAY');
   const step = f ? `STEP ${f.step}` : 'NO FRAMES';
   statusEl.className = `status readout ${store.live && state === 'live' ? 'live' : ''}`;
   statusEl.innerHTML = '';
-  for (const [k, v] of [['', mode], ['', step], ['', `${store.frames.length} FRAMES`]]) {
+  for (const v of [mode, step, `${store.frames.length} FRAMES`]) {
     const s = document.createElement('span');
-    s.textContent = k + v;
+    s.textContent = v;
     statusEl.appendChild(s);
   }
 }
 
-// ------------------------------------------------------------------------------------------------
-// placeholder layer visuals
-// ------------------------------------------------------------------------------------------------
-
-const boxGeom = new THREE.BoxGeometry(1, 1, 1);
-const edgeGeom = new THREE.EdgesGeometry(boxGeom);
-
-function placeholder(node, box) {
-  const accent = new THREE.Color(kindColor(node.kind));
-  const base = { color: accent.clone(), opacity: node.kind === 'norm' || node.kind === 'pool' ? 0.5 : 0.85 };
-  const group = new THREE.Group();
-  const body = new THREE.Mesh(boxGeom, new THREE.MeshStandardMaterial({
-    color: 0x06070a, emissive: accent, emissiveIntensity: 0.008, roughness: 0.8, metalness: 0.1,
-    transparent: true, opacity: 0.94,
-    polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,   // keep outlines crisp on the faces
-  }));
-  body.scale.set(box.w, box.h, box.d);
-  const edges = new THREE.LineSegments(edgeGeom, new THREE.LineBasicMaterial({
-    color: accent, transparent: true, opacity: base.opacity,
-  }));
-  edges.scale.copy(body.scale);
-  group.add(body, edges);
-  group.position.set(box.x, box.y, box.z);
-  return {
-    group,
-    pickables: [body],
-    // geometries are shared across placeholders: free only this node's materials
-    dispose() { body.material.dispose(); edges.material.dispose(); },
-    setState({ selected = false, hover = false }) {
-      edges.material.color.set(selected ? C.yellow : base.color);
-      edges.material.opacity = selected || hover ? 1 : base.opacity;
-      body.material.emissiveIntensity = selected ? 0.06 : hover ? 0.03 : 0.008;
-      if (selected) body.material.emissive.set(C.yellow); else body.material.emissive.copy(base.color);
-    },
-  };
+/** Replay transport: advances the cursor at PLAY_FPS; each step is a 'user' cursor move (pulses). */
+class Player {
+  constructor(store) { this.store = store; this.timer = null; this.onChange = () => {}; }
+  get playing() { return this.timer !== null; }
+  play() {
+    if (this.playing || !this.store.frames.length) return;
+    if (this.store.cursor >= this.store.frames.length - 1) this.store.setCursor(0);
+    this.timer = setInterval(() => {
+      const s = this.store;
+      if (s.cursor >= s.frames.length - 1) { this.pause(); return; }
+      s.setCursor(s.cursor + 1);
+    }, 1000 / PLAY_FPS);
+    this.onChange();
+  }
+  pause() { if (this.timer) { clearInterval(this.timer); this.timer = null; this.onChange(); } }
+  toggle() { if (this.playing) this.pause(); else this.play(); }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -88,13 +74,26 @@ async function main() {
   const store = new Store();
   const scene = new AtlasScene($('atlas'), store);
   const client = new DataClient({ token, runPath });
-  const visuals = new Map();
+  const player = new Player(store);
+  const glyphs = new Map();
+  let flow = null;
   let hover = null;
   let linkState = runPath ? 'replay' : 'connecting';
-  window.neuralmap = { store, scene, client };     // debugging / automation hook
+  window.neuralmap = { store, scene, client, player, glyphs, get flow() { return flow; } };   // debugging / automation
 
   const restyle = () => {
-    for (const [id, v] of visuals) v.setState({ selected: store.selection.layer === id, hover: hover?.layer === id });
+    for (const [id, g] of glyphs) {
+      g.setSelected(store.selection.layer === id);
+      g.setHover(hover?.layer === id);
+    }
+  };
+
+  /** Push the cursor frame into every glyph, refresh alert outlines. */
+  const applyFrame = (frame, delta) => {
+    for (const [id, g] of glyphs) g.update(frame?.layers?.[id], delta);
+    const active = new Map();
+    if (frame) for (const a of store.alerts({ window: ALERT_WINDOW })) if (a.layer) active.set(a.layer, a.kind);
+    for (const [id, g] of glyphs) g.setAlert(active.get(id) ?? null);
   };
 
   const renderHud = (graph) => {
@@ -112,24 +111,34 @@ async function main() {
     if (sig === graphSig) return;                   // same structure: keep scene objects and camera
     graphSig = sig;
     scene.clearLayers();
-    visuals.clear();
+    glyphs.clear();
+    flow?.dispose();
+    flow = null;
     if (!graph) return;
     const layout = computeLayout(graph);
     scene.setLayout(layout, { refit: true });      // first graph or a structural change
     for (const node of graph.nodes) {
-      const box = layout.get(node.id);
-      const v = placeholder(node, box);
-      visuals.set(node.id, v);
-      scene.addLayerObject(node.id, v.group, v.pickables, null, v.dispose);
+      const g = createGlyph(node, layout.get(node.id));
+      glyphs.set(node.id, g);
+      scene.addLayerObject(node.id, g.group, g.pickables, (hit) => g.unitAt(hit), () => g.dispose());
     }
+    flow = new SignalFlow(scene, graph, layout);
+    applyFrame(store.current(), 0);
     restyle();
   };
+
+  scene.onTick((dt, t) => {
+    for (const g of glyphs.values()) g.tick(dt, t);
+    flow?.tick(dt);
+  });
 
   store.addEventListener('graph', (e) => buildGraph(e.detail));
   store.addEventListener('select', (e) => {
     restyle();
     console.info('[neuralmap] select', e.detail.layer, e.detail.unit);
   });
+  scene.onHover((h) => { hover = h; restyle(); });
+
   // Status precedence: RECONNECTING (until the next hello) > RECOVERING FRAMES (until the gap fill
   // actually succeeds) > normal readout. Cursor/frames/hello updates never overwrite the warnings.
   let degraded = null;
@@ -139,11 +148,23 @@ async function main() {
       setStatus('LIVE · RECOVERING FRAMES', 'warn', `${degraded.error} — retrying every ≤ ${(degraded.retryIn / 1000).toFixed(0)} s`);
       return;
     }
-    setReadout(store, linkState);
+    setReadout(store, linkState, player.playing);
   };
-  store.addEventListener('cursor', readout);
+  player.onChange = readout;
+
+  store.addEventListener('cursor', (e) => {
+    const { frame, prev, cursor, source } = e.detail;
+    const delta = prev < 0 ? 0 : cursor - prev;
+    applyFrame(frame, delta);
+    // Particles only for single steps of time: a new live frame, or a replay play / scrub step.
+    // Bulk loads, gap fills and jumps never pulse.
+    if (flow && frame && (source === 'live' || (source === 'user' && Math.abs(delta) === 1))) {
+      flow.pulseForward(frame);
+      flow.pulseBackward(frame);
+    }
+    readout();
+  });
   store.addEventListener('frames', readout);      // bulk loads / gap fills (no per-frame animation)
-  scene.onHover((h) => { hover = h; restyle(); });
 
   setStatus(runPath ? 'LOADING RUN…' : 'CONNECTING…', 'info', runPath ?? location.host);
   let init;
@@ -161,16 +182,25 @@ async function main() {
   if (init.graph) store.setGraph(init.graph);
   else setStatus('WAITING FOR GRAPH…', 'info', 'the model has not run a forward pass yet');
   store.setFrames(init.frames);
-  if (!init.live && store.frames.length) store.setCursor(store.frames.length - 1);   // replay opens on the final state
+  if (!init.live && store.frames.length) {
+    // replay opens on the final state, or on ?step=N (last frame at or before N)
+    let i = store.frames.length - 1;
+    if (startStep !== null) {
+      const after = store.frames.findIndex((f) => f.step > startStep);
+      i = after === -1 ? store.frames.length - 1 : Math.max(0, after - 1);
+    }
+    store.setCursor(i);
+  }
   readout();
 
   if (focusId && store.node(focusId)) store.select(focusId, null);
+  if (autoplay && !init.live) player.play();
 
   if (init.live) {
     client.connect({
       onGraph: (g) => store.setGraph(g),
-      onFrame: (f) => store.addFrame(f),          // live: store emits 'frame' {live: true}
-      onFrames: (batch) => store.setFrames(batch), // gap fill: one 'frames' event
+      onFrame: (f) => store.addFrame(f),          // live: store emits 'frame' {live: true} + cursor 'live'
+      onFrames: (batch) => store.setFrames(batch), // gap fill: one 'frames' event, no pulses
       onRoles: (r) => store.setRoles(r),
       onStatus: (state, info) => {
         if (state === 'degraded') { degraded = info; linkState = 'live'; readout(); return; }
