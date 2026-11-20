@@ -32,3 +32,52 @@ def test_missing_files(tmp_path):
     rd = RunReader(tmp_path)
     assert rd.get_meta() == {} and rd.get_graph() is None
     assert rd.get_frames() == [] and rd.get_topk() == {} and rd.get_roles() == {}
+
+
+def test_partial_line_completed_later(tmp_path):
+    d = tmp_path / "p"; d.mkdir()
+    path = d / "frames.ndjson"
+    path.write_bytes(b'{"step": 0}\n{"step": 1')
+    rd = RunReader(d)
+    assert [f["step"] for f in rd.get_frames()] == [0]
+    with open(path, "ab") as f: f.write(b'}\n{"step": 2}\n')
+    assert [f["step"] for f in rd.get_frames()] == [0, 1, 2]
+    assert [f["step"] for f in rd.get_frames()] == [0, 1, 2]
+
+
+def test_malformed_line_skipped(tmp_path):
+    d = tmp_path / "m"; d.mkdir()
+    (d / "frames.ndjson").write_bytes(b'{"step": 0}\nnot json\n{"step": 2}\n')
+    rd = RunReader(d)
+    assert [f["step"] for f in rd.get_frames()] == [0, 2]
+    with open(d / "frames.ndjson", "ab") as f: f.write(b'{"step": 3}\n')
+    assert [f["step"] for f in rd.get_frames()] == [0, 2, 3]
+
+
+def test_truncated_file_resets(tmp_path):
+    d = tmp_path / "t"; d.mkdir()
+    (d / "frames.ndjson").write_bytes(b'{"step": 0}\n{"step": 1}\n')
+    rd = RunReader(d)
+    assert len(rd.get_frames()) == 2
+    (d / "frames.ndjson").write_bytes(b'{"step": 7}\n')
+    assert [f["step"] for f in rd.get_frames(-5)] == [7]
+
+
+def test_threaded_writer_reader(tmp_path):
+    import threading
+    N = 300
+    r = Recorder(tmp_path / "th")
+    rd = RunReader(tmp_path / "th")
+    done = threading.Event()
+    seen = []
+
+    def reader():
+        while not done.is_set():
+            seen.append(len(rd.get_frames()))
+
+    t = threading.Thread(target=reader); t.start()
+    for i in range(N):
+        r.write_frame(Frame(step=i, t=0.0, loss=0.0, layers={}))
+    done.set(); t.join(); r.close()
+    assert [f["step"] for f in rd.get_frames()] == list(range(N))
+    assert seen == sorted(seen)

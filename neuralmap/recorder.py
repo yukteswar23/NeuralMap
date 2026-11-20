@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -10,27 +11,34 @@ from pathlib import Path
 
 from .protocol import Frame, Graph, to_dict
 
+log = logging.getLogger("neuralmap")
+_RETRIES = 10
+_RETRY_SLEEP = 0.02
+
 
 def default_run_dir(name: str, root: Path | str = ".neuralmap/runs") -> Path:
     root = Path(root)
     base = f"{datetime.now():%Y%m%d-%H%M%S}-{name}"
+    root.mkdir(parents=True, exist_ok=True)
     path, n = root / base, 1
-    while path.exists():
-        n += 1
-        path = root / f"{base}-{n}"
-    path.mkdir(parents=True)
-    return path
+    while True:
+        try:
+            path.mkdir()
+            return path
+        except FileExistsError:
+            n += 1
+            path = root / f"{base}-{n}"
 
 
-def _replace(src: Path, dst: Path, tries: int = 10) -> None:
-    for i in range(tries):
+def _replace(src: Path, dst: Path) -> None:
+    for i in range(_RETRIES):
         try:
             os.replace(src, dst)
             return
         except PermissionError:  # Windows: target open in another thread
-            if i == tries - 1:
+            if i == _RETRIES - 1:
                 raise
-            time.sleep(0.02)
+            time.sleep(_RETRY_SLEEP)
 
 
 class Recorder:
@@ -44,8 +52,11 @@ class Recorder:
         data = json.dumps(obj, allow_nan=False).encode("utf-8")
         with self._lock:
             tmp = self.run_dir / (name + ".tmp")
-            tmp.write_bytes(data)
-            _replace(tmp, self.run_dir / name)
+            try:
+                tmp.write_bytes(data)
+                _replace(tmp, self.run_dir / name)
+            finally:
+                tmp.unlink(missing_ok=True)
 
     def write_meta(self, meta: dict) -> None:
         self._write_json("meta.json", meta)
@@ -82,13 +93,14 @@ class RunReader:
 
     def _load(self, name: str, default):
         p = self.run_dir / name
-        for i in range(5):
+        for _ in range(_RETRIES):
             try:
                 return json.loads(p.read_bytes().decode("utf-8"))
             except FileNotFoundError:
                 return default
             except (PermissionError, json.JSONDecodeError):
-                time.sleep(0.02)
+                time.sleep(_RETRY_SLEEP)
+        log.warning("could not read %s after %d attempts", p, _RETRIES)
         return default
 
     def get_meta(self) -> dict:
@@ -104,16 +116,26 @@ class RunReader:
         return self._load("roles.json", {})
 
     def get_frames(self, start: int = 0) -> list[dict]:
+        start = max(start, 0)
         with self._lock:
             try:
                 with open(self.run_dir / "frames.ndjson", "rb") as fh:
+                    size = fh.seek(0, os.SEEK_END)
+                    if size < self._offset:  # truncated/rewritten: start over
+                        self._frames, self._offset = [], 0
                     fh.seek(self._offset)
                     chunk = fh.read()
             except FileNotFoundError:
                 return self._frames[start:]
             end = chunk.rfind(b"\n") + 1  # drop trailing partial line
+            new = []
             for line in chunk[:end].splitlines():
-                if line.strip():
-                    self._frames.append(json.loads(line))
+                if not line.strip():
+                    continue
+                try:
+                    new.append(json.loads(line))
+                except ValueError:
+                    log.warning("skipping malformed line in %s", self.run_dir / "frames.ndjson")
+            self._frames.extend(new)
             self._offset += end
             return self._frames[start:]
