@@ -71,6 +71,8 @@ function placeholder(node, box) {
   return {
     group,
     pickables: [body],
+    // geometries are shared across placeholders: free only this node's materials
+    dispose() { body.material.dispose(); edges.material.dispose(); },
     setState({ selected = false, hover = false }) {
       edges.material.color.set(selected ? C.yellow : base.color);
       edges.material.opacity = selected || hover ? 1 : base.opacity;
@@ -95,17 +97,21 @@ async function main() {
     for (const [id, v] of visuals) v.setState({ selected: store.selection.layer === id, hover: hover?.layer === id });
   };
 
+  let graphSig = null;
   const buildGraph = (graph) => {
+    const sig = graphSignature(graph);
+    if (sig === graphSig) return;                   // re-sent identical graph: keep scene and camera
+    graphSig = sig;
     scene.clearLayers();
     visuals.clear();
     if (!graph) return;
     const layout = computeLayout(graph);
-    scene.setLayout(layout);
+    scene.setLayout(layout, { refit: true });      // first graph or a structural change
     for (const node of graph.nodes) {
       const box = layout.get(node.id);
       const v = placeholder(node, box);
       visuals.set(node.id, v);
-      scene.addLayerObject(node.id, v.group, v.pickables);
+      scene.addLayerObject(node.id, v.group, v.pickables, null, v.dispose);
     }
     document.title = `NeuralMap · ${graph.model_name}`;
     $('hud').innerHTML = `<div class="brand">NEURALMAP</div>
@@ -119,7 +125,9 @@ async function main() {
     restyle();
     console.info('[neuralmap] select', e.detail.layer, e.detail.unit);
   });
-  store.addEventListener('cursor', () => setReadout(store, linkState));
+  const readout = () => { if (store.graph) setReadout(store, linkState); };
+  store.addEventListener('cursor', readout);
+  store.addEventListener('frames', readout);      // bulk loads / gap fills (no per-frame animation)
   scene.onHover((h) => { hover = h; restyle(); });
 
   setStatus(runPath ? 'LOADING RUN…' : 'CONNECTING…', 'info', runPath ?? location.host);
@@ -146,15 +154,25 @@ async function main() {
   if (init.live) {
     client.connect({
       onGraph: (g) => store.setGraph(g),
-      onFrame: (f) => store.addFrame(f),
+      onFrame: (f) => store.addFrame(f),          // live: store emits 'frame' {live: true}
+      onFrames: (batch) => store.setFrames(batch), // gap fill: one 'frames' event
       onRoles: (r) => store.setRoles(r),
       onStatus: (state, info) => {
         linkState = state;
         if (state === 'reconnecting') setStatus('RECONNECTING…', 'warn', `retry in ${(info.delay / 1000).toFixed(0)} s`);
+        else if (state === 'degraded') setStatus('LIVE · RECOVERING FRAMES', 'warn', `${info.error} — retry in ${(info.retryIn / 1000).toFixed(0)} s`);
         else if (store.graph) setReadout(store, state);
       },
     });
   }
+}
+
+/** Structural identity of a graph: same nodes (id/kind/units/depth) and edges => same scene. */
+function graphSignature(g) {
+  if (!g) return '';
+  const n = (g.nodes ?? []).map((x) => `${x.id}|${x.kind}|${x.n_units}|${x.depth}`).join(';');
+  const e = (g.edges ?? []).map((x) => `${x.src}>${x.dst}:${x.kind}`).join(';');
+  return `${g.model_name}#${n}#${e}`;
 }
 
 function escapeHtml(s) {

@@ -1,6 +1,18 @@
 import re
+import shutil
 from pathlib import Path
+
+import pytest
+
 WEB = Path(__file__).resolve().parents[1] / "neuralmap" / "web"
+NODE_TESTS = Path(__file__).resolve().parent / "web"
+
+
+def _node():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    return node
 
 def test_index_and_importmap():
     html = (WEB / "index.html").read_text(encoding="utf-8")
@@ -16,9 +28,8 @@ def test_all_relative_imports_resolve():
             assert (js.parent / spec).resolve().exists(), f"{js.name}: {spec}"
 
 def test_js_syntax():
-    import shutil, subprocess
-    node = shutil.which("node")
-    if not node: return
+    import subprocess
+    node = _node()
     for js in (WEB / "src").rglob("*.js"):
         r = subprocess.run([node, "--check", str(js)], capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
@@ -26,16 +37,15 @@ def test_js_syntax():
 
 def test_layout_and_store_logic(tmp_path):
     """Exercise the pure modules (layout.js, store.js, data.js parsing) in node against a synth graph."""
-    import json, shutil, subprocess
-    node = shutil.which("node")
-    if not node: return
+    import json, subprocess
+    node = _node()
     from neuralmap.synth import synth_run
     run = synth_run(tmp_path / "run", steps=60, every=10)
     src = (WEB / "src").as_uri()
     script = tmp_path / "check.mjs"
     script.write_text(f"""
 import {{ readFileSync }} from 'node:fs';
-import {{ computeLayout, SPACING }} from '{src}/layout.js';
+import {{ computeLayout, footprint, SPACING }} from '{src}/layout.js';
 import {{ Store }} from '{src}/store.js';
 import {{ parseNdjson }} from '{src}/data.js';
 const graph = JSON.parse(readFileSync({json.dumps(str(run / "graph.json"))}, 'utf8'));
@@ -45,11 +55,13 @@ const ys = L.order.map((id) => L.get(id).y);
 const out = {{
   n: L.size, spacing: ys.every((y, i) => i === 0 || Math.abs(ys[i - 1] - y - SPACING) < 1e-9),
   top: L.order[0], widths: [...L.values()].every((b) => b.w >= 2 && b.w <= 10),
-  attnWider: L.get('blocks.0.attn').w > L.get('blocks.0.norm1').w / 2 && L.get('blocks.0.attn').w >= 6,
+  // wide kinds get a larger footprint than a non-wide layer with the same unit count
+  attnWider: L.get('blocks.0.attn').w > footprint({{ kind: 'linear', n_units: 4 }}) && L.get('blocks.0.attn').w >= 6,
+  embedWider: L.get('embed').w > L.get('blocks.0.norm1').w,
   skips: L.skips,
 }};
 const s = new Store(); const seen = [];
-for (const t of ['graph', 'frame', 'cursor', 'select']) s.addEventListener(t, () => seen.push(t));
+for (const t of ['graph', 'frame', 'frames', 'cursor', 'select']) s.addEventListener(t, () => seen.push(t));
 s.setMeta({{}}, true); s.setGraph(graph); s.setFrames(frames);
 out.cursorFollows = s.cursor === frames.length - 1 && s.follow;
 s.setCursor(0); out.unfollow = !s.follow && s.current().step === frames[0].step;
@@ -64,7 +76,17 @@ console.log(JSON.stringify(out));
     assert r.returncode == 0, r.stderr
     out = json.loads(r.stdout)
     assert out["n"] == len(json.loads((run / "graph.json").read_text())["nodes"])
-    assert out["spacing"] and out["widths"] and out["attnWider"] and out["top"] == "embed"
+    assert out["spacing"] and out["widths"] and out["attnWider"] and out["embedWider"] and out["top"] == "embed"
     assert {"src": "embed", "dst": "blocks.1.norm1"} in out["skips"]
     assert out["cursorFollows"] and out["unfollow"] and out["dedupe"] and out["hist"] and out["sel"]
-    assert out["events"] == ["cursor", "frame", "graph", "select"]
+    assert out["events"] == ["cursor", "frame", "frames", "graph", "select"]
+
+
+def test_node_unit_suites():
+    """DataClient (mock fetch + EventSource: gap fills, reconnects, retries) and Store unit tests."""
+    import subprocess
+    node = _node()
+    files = sorted(str(f) for f in NODE_TESTS.glob("*.test.mjs"))
+    assert files
+    r = subprocess.run([node, "--test", *files], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout[-4000:] + r.stderr[-2000:]

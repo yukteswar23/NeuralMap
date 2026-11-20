@@ -1,0 +1,113 @@
+// node --test tests/web/  — Store events, history views and memory caps.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { Store, FULL_PAYLOAD_FRAMES, UNIT_ACT_FRAMES } from '../../neuralmap/web/src/store.js';
+
+const edges = Array.from({ length: 33 }, (_, i) => -4 + i * 0.25);
+const frame = (step) => ({
+  step, t: step, loss: 1 / (step + 1), alerts: [],
+  layers: {
+    a: {
+      act_mean: step, act_std: 1, dead_frac: 0.1, sat_frac: 0, grad_norm: step * 2,
+      act_hist: new Array(32).fill(1), hist_edges: [...edges], unit_act: [step, step + 1, step + 2],
+      feature_maps: ['AAAA'], attn: { patterns: ['BBBB'], entropy: [0.5] },
+    },
+  },
+});
+const record = (s) => {
+  const ev = [];
+  for (const t of ['graph', 'frame', 'frames', 'cursor', 'select', 'roles']) s.addEventListener(t, (e) => ev.push([t, e.detail]));
+  return ev;
+};
+
+test('bulk setFrames emits one frames event and one cursor event', () => {
+  const s = new Store();
+  s.setMeta({}, false);
+  const ev = record(s);
+  s.setFrames(Array.from({ length: 50 }, (_, i) => frame(i * 10)));
+  assert.deepEqual(ev.map(([t]) => t), ['frames', 'cursor']);
+  assert.equal(ev[0][1].added, 50);
+  assert.equal(s.frames.length, 50);
+});
+
+test('addFrame emits frame {frame, live} for live appends', () => {
+  const s = new Store();
+  s.setMeta({}, true);
+  const ev = record(s);
+  const f = frame(10);
+  s.addFrame(f);
+  const fe = ev.find(([t]) => t === 'frame');
+  assert.equal(fe[1].frame, f);
+  assert.equal(fe[1].live, true);
+  assert.equal(s.cursor, 0);
+});
+
+test('history() is a stable view that grows in place', () => {
+  const s = new Store();
+  s.setMeta({}, true);
+  s.setFrames([frame(0), frame(10)]);
+  const h = s.history('a', 'grad_norm');
+  assert.equal(s.history('a', 'grad_norm'), h, 'same array instance on repeated calls');
+  s.addFrame(frame(20));
+  assert.equal(h.length, 3);
+  assert.deepEqual(h[2], { step: 20, v: 40 });
+  assert.equal(s.history('b', 'grad_norm')[0].v, null);
+});
+
+test('replacing the frame under the cursor re-emits cursor; out-of-order insert keeps order', () => {
+  const s = new Store();
+  s.setMeta({}, false);
+  s.setFrames([frame(0), frame(10), frame(20)]);
+  s.setCursor(1);
+  const ev = record(s);
+  const g = frame(10);
+  g.loss = 99;
+  s.addFrame(g);
+  const cur = ev.filter(([t]) => t === 'cursor');
+  assert.equal(cur.length, 1);
+  assert.equal(cur[0][1].frame.loss, 99);
+  s.addFrame(frame(5));
+  assert.deepEqual(s.frames.map((f) => f.step), [0, 5, 10, 20]);
+  assert.equal(s.current().step, 10, 'cursor still points at the same frame');
+  assert.equal(s.history('a', 'act_mean').length, 4);
+});
+
+test('heavy payloads are trimmed beyond the caps; scalars and histograms are kept', () => {
+  const s = new Store();
+  s.setMeta({}, true);
+  const n = UNIT_ACT_FRAMES + 5;
+  s.setFrames(Array.from({ length: n }, (_, i) => frame(i)));
+  const first = s.frames[0].layers.a;
+  const lastFull = s.frames[n - FULL_PAYLOAD_FRAMES].layers.a;
+  const trimmed = s.frames[n - FULL_PAYLOAD_FRAMES - 1].layers.a;
+  assert.equal(first.feature_maps, null);
+  assert.equal(first.attn.patterns, null);
+  assert.deepEqual(first.attn.entropy, [0.5]);
+  assert.equal(first.unit_act, null);
+  assert.equal(first.act_hist.length, 32);
+  assert.equal(first.act_mean, 0);
+  assert.deepEqual(lastFull.feature_maps, ['AAAA']);
+  assert.equal(trimmed.feature_maps, null);
+  assert.ok(s.frames[n - 1].layers.a.unit_act instanceof Float32Array);
+  assert.ok(s.frames[n - UNIT_ACT_FRAMES].layers.a.unit_act instanceof Float32Array);
+  assert.equal(s.frames[n - UNIT_ACT_FRAMES - 1].layers.a.unit_act, null);
+  assert.ok(s.frames[0].trimmed.payload && s.frames[0].trimmed.units);
+  assert.equal(s.frames[1].layers.a.hist_edges, s.frames[0].layers.a.hist_edges, 'identical edges are shared');
+  assert.equal(s.unitHistory('a', 1).length, UNIT_ACT_FRAMES);
+});
+
+test('alerts window and selection', () => {
+  const s = new Store();
+  s.setMeta({}, false);
+  const fs = Array.from({ length: 10 }, (_, i) => frame(i));
+  fs[2].alerts = [{ step: 2, kind: 'dead' }];
+  fs[8].alerts = [{ step: 8, kind: 'stalled' }];
+  s.setFrames(fs);
+  s.setCursor(9);
+  assert.equal(s.alerts().length, 2);
+  assert.deepEqual(s.alerts({ window: 5 }).map((a) => a.step), [8]);
+  s.select('a', 2);
+  assert.deepEqual(s.selection, { layer: 'a', unit: 2 });
+  s.select(null, 3);
+  assert.deepEqual(s.selection, { layer: null, unit: null });
+});

@@ -1,6 +1,11 @@
 // DataClient: one interface over two transports.
 //   static mode (runPath set): plain files of a run directory, served by any static server.
 //   API mode   (default)     : the NeuralMap server's REST endpoints + SSE stream.
+//
+// Frame accounting (API mode): `nFrames` is the client's position in the server's frame list, i.e. the
+// `from` for /api/frames. It advances only for frames actually accepted (new step) and, after a gap fill,
+// to max(nFrames, from + returned.length). Duplicates never advance it, so a later reconnect can never
+// skip frames published while the client was disconnected.
 
 export class HttpError extends Error {
   constructor(url, status) {
@@ -19,17 +24,22 @@ export function parseNdjson(text) {
   return out;
 }
 
-const BACKOFF_MIN = 1000;
-const BACKOFF_MAX = 10000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export class DataClient {
-  constructor({ base = '', token = null, runPath = null } = {}) {
+  /**
+   * base: URL prefix (API mode) · token: appended as ?token= to API requests ·
+   * runPath: static mode run directory · backoff: reconnect / gap-fill retry backoff in ms (1 s -> 10 s)
+   */
+  constructor({ base = '', token = null, runPath = null, backoff = { min: 1000, max: 10000 } } = {}) {
     this.base = base.replace(/\/$/, '');
     this.token = token;
     this.runPath = runPath ? runPath.replace(/\/$/, '') : null;
+    this.backoff = backoff;
     this.live = false;
-    this.nFrames = 0;      // frames delivered so far (index into the server's frame list)
-    this.lastStep = -Infinity;
+    this.nFrames = 0;            // position in the server's frame list (see header)
+    this.lastStep = -Infinity;   // newest step delivered
+    this.hasGraph = false;
     this._es = null;
     this._timer = null;
     this._closed = false;
@@ -70,6 +80,7 @@ export class DataClient {
         this._get(`${p}/topk.json`, { optional: true }),
         this._get(`${p}/roles.json`, { optional: true }),
       ]);
+      frames = (frames ?? []).filter((f) => typeof f?.step === 'number').sort((a, b) => a.step - b.step);
       this.live = false;
     } else {
       meta = await this._get('/api/meta');
@@ -81,17 +92,20 @@ export class DataClient {
       ]);
       this.live = !!meta?.live;
     }
-    frames = this._accept(frames ?? []);
+    const raw = frames ?? [];
+    frames = this._accept(raw);
+    this.nFrames = Math.max(this.nFrames, raw.length);
+    this.hasGraph = !!graph;
     return { meta: meta ?? {}, graph: graph ?? null, frames, topk: topk ?? {}, roles: roles ?? {}, live: this.live };
   }
 
-  /** Keep only frames newer than anything delivered; advances the frame counter. */
+  /** Keep only frames newer than anything delivered. Each accepted frame advances nFrames by one. */
   _accept(frames) {
     const out = [];
     for (const f of frames) {
-      this.nFrames++;
       if (typeof f?.step === 'number' && f.step > this.lastStep) {
         this.lastStep = f.step;
+        this.nFrames++;
         out.push(f);
       }
     }
@@ -99,35 +113,77 @@ export class DataClient {
   }
 
   /**
-   * Live mode only. Opens the SSE stream with exponential-backoff reconnect (1 s -> 10 s).
-   * Gaps (frames published while disconnected) are filled from /api/frames?from=<n>.
-   * onStatus(state, info): state in 'connecting' | 'live' | 'reconnecting' | 'idle'.
+   * Live mode only. Opens the SSE stream with exponential-backoff reconnect.
+   * On every `hello`: missing frames are filled from /api/frames?from=<nFrames> (retried with backoff on
+   * failure; stream frames are held back meanwhile so delivery stays in order), the graph is re-fetched
+   * if none is known yet, and roles/topk are refreshed.
+   *
+   *   onFrame(frame)        one live frame from the stream
+   *   onFrames(frames)      a batch recovered by a gap fill (falls back to onFrame per frame)
+   *   onGraph(graph)        onRoles({roles, topk})
+   *   onStatus(state, info) state: 'connecting' | 'live' | 'reconnecting' | 'degraded' | 'idle'
+   *                         'degraded' info: {reason: 'gap-fill', error, retryIn}
    * Returns { close() }.
    */
-  connect({ onGraph = () => {}, onFrame = () => {}, onRoles = () => {}, onStatus = () => {} } = {}) {
+  connect({ onGraph = () => {}, onFrame = () => {}, onFrames = null, onRoles = () => {}, onStatus = () => {} } = {}) {
     if (!this.live || this.isStatic) {
       onStatus('idle', {});
       return { close() {} };
     }
     this._closed = false;
-    let delay = BACKOFF_MIN;
-    let filling = false;
-    let buffered = [];
+    let delay = this.backoff.min;
+    let filling = false;      // a gap fill is running; stream frames are held
+    let refill = false;       // another hello arrived during the fill: fill again afterwards
+    let held = [];
 
-    const deliver = (frames) => { for (const f of this._accept(frames)) onFrame(f); };
+    const deliverBatch = (frames) => {
+      const ok = this._accept(frames);
+      if (!ok.length) return;
+      if (onFrames) onFrames(ok); else ok.forEach(onFrame);
+    };
+    const deliverOne = (f) => { for (const g of this._accept([f])) onFrame(g); };
 
     const fillGap = async () => {
+      if (filling) { refill = true; return; }
       filling = true;
+      let wait = this.backoff.min;
+      let failed = false;
+      while (!this._closed) {
+        refill = false;
+        const from = this.nFrames;
+        try {
+          const missing = (await this._get(`/api/frames?from=${from}`)) ?? [];
+          deliverBatch(missing);
+          this.nFrames = Math.max(this.nFrames, from + missing.length);
+          if (failed) onStatus('live', { recovered: true });
+          failed = false;
+          if (!refill) break;
+        } catch (err) {
+          failed = true;
+          onStatus('degraded', { reason: 'gap-fill', error: String(err?.message ?? err), retryIn: wait });
+          await sleep(wait);
+          wait = Math.min(wait * 2, this.backoff.max);
+        }
+      }
+      filling = false;
+      const pending = held;
+      held = [];
+      for (const f of pending) deliverOne(f);
+    };
+
+    const refreshAux = async () => {
       try {
-        const missing = await this._get(`/api/frames?from=${this.nFrames}`);
-        deliver(missing ?? []);
+        if (!this.hasGraph) {
+          const g = await this._get('/api/graph', { optional: true });
+          if (g && !this.hasGraph) { this.hasGraph = true; onGraph(g); }
+        }
+        const [roles, topk] = await Promise.all([
+          this._get('/api/roles', { optional: true }),
+          this._get('/api/topk', { optional: true }),
+        ]);
+        if (roles || topk) onRoles({ roles: roles ?? undefined, topk: topk ?? undefined });
       } catch (err) {
-        console.warn('[neuralmap] gap fill failed', err);
-      } finally {
-        filling = false;
-        const pending = buffered;
-        buffered = [];
-        deliver(pending);
+        console.warn('[neuralmap] refresh after hello failed', err);
       }
     };
 
@@ -142,16 +198,20 @@ export class DataClient {
       this._es = es;
       es.addEventListener('hello', (ev) => {
         const hello = parse(ev) ?? {};
-        delay = BACKOFF_MIN;
+        delay = this.backoff.min;
         onStatus('live', hello);
-        if ((hello.frames ?? 0) > this.nFrames) fillGap();
+        if ((hello.frames ?? 0) > this.nFrames || filling) fillGap();
+        refreshAux();
       });
-      es.addEventListener('graph', (ev) => { const g = parse(ev); if (g) onGraph(g); });
+      es.addEventListener('graph', (ev) => {
+        const g = parse(ev);
+        if (g) { this.hasGraph = true; onGraph(g); }
+      });
       es.addEventListener('roles', (ev) => { const r = parse(ev); if (r) onRoles(r); });
       es.addEventListener('frame', (ev) => {
         const f = parse(ev);
         if (!f) return;
-        if (filling) buffered.push(f); else deliver([f]);
+        if (filling) held.push(f); else deliverOne(f);
       });
       es.onerror = () => {
         es.close();
@@ -159,7 +219,7 @@ export class DataClient {
         if (this._closed) return;
         onStatus('reconnecting', { delay });
         this._timer = setTimeout(open, delay);
-        delay = Math.min(delay * 2, BACKOFF_MAX);
+        delay = Math.min(delay * 2, this.backoff.max);
       };
     };
 

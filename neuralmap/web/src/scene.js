@@ -12,6 +12,10 @@ import { C, CSS, FONT } from './theme.js';
 const ISO_DIR = new THREE.Vector3(1, 0.82, 1).normalize();
 const CAM_DIST = 400;
 const BLOOM = { strength: 0.9, radius: 0.4, threshold: 0.15 };
+// The PiP magnifies one layer to fill its viewport, so the same bloom would wash its background; use a
+// tighter, weaker glow there so the field stays black.
+const PIP_BLOOM = { strength: 0.45, radius: 0.15, threshold: 0.3 };
+const LABEL_PX = 11;          // on-screen height (CSS px) of ruler label sprites, independent of zoom
 const PIP_FRACTION = 0.3;     // PiP width as a fraction of the viewport width
 const PIP_ASPECT = 4 / 3;
 const PIP_BG = C.bg;
@@ -48,7 +52,14 @@ export class AtlasScene {
     this.canvas = canvas;
     this.store = store;
     this.layout = null;
-    this.layers = new Map();          // id -> {object, pickables, unitAt}
+    this.layers = new Map();          // id -> {object, pickables, unitAt, dispose}
+    this._labels = [];                // constant-screen-size sprites: {sprite, aspect, px}
+    this._labelKey = '';
+    this._tipKey = null;
+    this._hidden = [];                // scratch for PiP isolation (no per-frame allocation)
+    this._w = 1; this._h = 1;         // cached viewport size (CSS px), updated in resize()
+    this._rect = { left: 0, top: 0 };
+    this._pip = { x: 0, y: 0, w: 1, h: 1 };
     this._pickables = [];
     this._ticks = new Set();
     this._hoverFns = new Set();
@@ -102,21 +113,23 @@ export class AtlasScene {
     this.controls.addEventListener('start', () => { this._tween = null; });
 
     // post-processing --------------------------------------------------------------------------
-    this.composer = this._makeComposer(this.camera, null);
-    this.pipComposer = this._makeComposer(this.pipCamera, PIP_BG);
+    this.composer = this._makeComposer(this.camera, null, BLOOM);
+    this.pipComposer = this._makeComposer(this.pipCamera, PIP_BG, PIP_BLOOM);
 
     // DOM overlays -----------------------------------------------------------------------------
     this._buildOverlays();
 
     // events -----------------------------------------------------------------------------------
-    this._onResize = () => this.resize();
-    window.addEventListener('resize', this._onResize);
-    canvas.addEventListener('pointerdown', (e) => this._onPointerDown(e));
-    canvas.addEventListener('pointerup', (e) => this._onPointerUp(e));
-    canvas.addEventListener('pointermove', (e) => this._onPointerMove(e));
-    canvas.addEventListener('pointerleave', () => { this._pointer.inside = false; this._pointer.dirty = true; });
-    canvas.addEventListener('dblclick', () => { if (this.store.selection.layer) this.focus(this.store.selection.layer); });
-    store.addEventListener('select', () => this._syncPipLabel());
+    this._listeners = [
+      [window, 'resize', () => this.resize()],
+      [canvas, 'pointerdown', (e) => this._onPointerDown(e)],
+      [canvas, 'pointerup', (e) => this._onPointerUp(e)],
+      [canvas, 'pointermove', (e) => this._onPointerMove(e)],
+      [canvas, 'pointerleave', () => { this._pointer.inside = false; this._pointer.dirty = true; }],
+      [canvas, 'dblclick', () => { if (this.store.selection.layer) this.focus(this.store.selection.layer); }],
+      [store, 'select', () => this._syncPipLabel()],
+    ];
+    for (const [t, type, fn] of this._listeners) t.addEventListener(type, fn);
 
     this.raycaster = new THREE.Raycaster();
     this.timer = new THREE.Timer();
@@ -125,12 +138,12 @@ export class AtlasScene {
     this.renderer.setAnimationLoop(this._loop);
   }
 
-  _makeComposer(camera, clearColor) {
+  _makeComposer(camera, clearColor, b) {
     const composer = new EffectComposer(this.renderer);
     const pass = new RenderPass(this.scene, camera);
     if (clearColor !== null) { pass.clearColor = new THREE.Color(clearColor); pass.clearAlpha = 1; }
     composer.addPass(pass);
-    const bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), BLOOM.strength, BLOOM.radius, BLOOM.threshold);
+    const bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), b.strength, b.radius, b.threshold);
     composer.addPass(bloom);
     composer.addPass(new OutputPass());
     composer.bloom = bloom;
@@ -141,23 +154,32 @@ export class AtlasScene {
   // public API
   // ---------------------------------------------------------------------------------------------
 
-  /** Install the tower layout: builds floor grid + depth ruler and frames the camera. */
-  setLayout(layout) {
+  /**
+   * Install the tower layout: builds floor grid + depth ruler. The camera is re-framed only when
+   * `refit` (default: only for the first layout), so a re-sent graph never yanks the view.
+   */
+  setLayout(layout, { refit = !this.layout } = {}) {
     this.layout = layout;
     this._buildStage();
-    this.fit();
+    if (refit) this.fit();
     this._syncPipLabel();
   }
 
-  /** Register the visual for a layer. pickables are raycast; unitAt(hit) -> unit index | null. */
-  addLayerObject(id, object3d, pickables = [], unitAt = null) {
+  /**
+   * Register the visual for a layer. pickables are raycast; unitAt(hit) -> unit index | null.
+   * Disposal contract (removeLayerObject / clearLayers / dispose): if `dispose` is given, or the object
+   * has `userData.dispose`, that function is called and owns freeing GPU resources (use it when
+   * geometries/materials are shared). Otherwise every geometry, material and texture under the object
+   * is disposed.
+   */
+  addLayerObject(id, object3d, pickables = [], unitAt = null, dispose = null) {
     this.removeLayerObject(id);
     const box = this.layout?.get(id);
     if (box && object3d.position.lengthSq() === 0) object3d.position.set(box.x, box.y, box.z);
     object3d.userData.layerId = id;
     for (const p of pickables) p.userData.layerId = id;
     this.world.add(object3d);
-    this.layers.set(id, { object: object3d, pickables, unitAt });
+    this.layers.set(id, { object: object3d, pickables, unitAt, dispose });
     this._rebuildPickables();
   }
 
@@ -166,6 +188,8 @@ export class AtlasScene {
     if (!e) return;
     this.world.remove(e.object);
     this.layers.delete(id);
+    const custom = e.dispose ?? e.object.userData.dispose;
+    if (typeof custom === 'function') custom(); else disposeTree(e.object);
     this._rebuildPickables();
   }
 
@@ -204,45 +228,58 @@ export class AtlasScene {
     this.camera.lookAt(centre);
     this.camera.updateMatrixWorld(true);
     const { ex, ey } = this._extents(this.camera, min, max, centre);
-    const aspect = this._size().w / Math.max(1, this._size().h);
+    const aspect = this._w / this._h;
     this._viewHalf = Math.max(ey, ex / aspect) * 1.12;
     this.camera.zoom = 1;
     this._applyFrustum();
     this.controls.update();
   }
 
+  /** Re-measure the canvas. The only place that reads layout from the DOM; everything else uses the cache. */
   resize() {
-    const { w, h } = this._size();
+    const rect = this.canvas.getBoundingClientRect();
+    this._rect = { left: rect.left, top: rect.top };
+    this._w = Math.max(1, Math.round(rect.width) || window.innerWidth);
+    this._h = Math.max(1, Math.round(rect.height) || window.innerHeight);
+    const w = this._w, h = this._h;
     this.renderer.setSize(w, h, false);
     const pr = this.renderer.getPixelRatio();
     this.composer.setPixelRatio(pr);
     this.composer.setSize(w, h);
-    const pip = this.pipRect();
-    this.pipComposer.setPixelRatio(pr);
-    this.pipComposer.setSize(pip.w, pip.h);
-    this._applyFrustum();
-    this._layoutPipFrame();
-  }
-
-  /** PiP viewport in CSS pixels, origin bottom-left (WebGL convention). */
-  pipRect() {
-    const { w, h } = this._size();
     const pw = Math.round(w * PIP_FRACTION);
     const ph = Math.round(Math.min(pw / PIP_ASPECT, h * 0.45));
-    return { x: w - pw - this.pipInsets.right, y: this.pipInsets.bottom, w: pw, h: ph };
+    this._pip = { x: w - pw - this.pipInsets.right, y: this.pipInsets.bottom, w: pw, h: ph };
+    this.pipComposer.setPixelRatio(pr);
+    this.pipComposer.setSize(pw, ph);
+    this._applyFrustum();
+    this._layoutPipFrame();
+    this._labelKey = '';
   }
+
+  /** PiP viewport in CSS pixels, origin bottom-left (WebGL convention). Cached; treat as read-only. */
+  pipRect() { return this._pip; }
 
   setPipInsets({ right = this.pipInsets.right, bottom = this.pipInsets.bottom } = {}) {
     this.pipInsets = { right, bottom };
     this.resize();
   }
 
+  /** Tear everything down: loop, listeners, layer objects, stage, fx, post-processing, DOM overlays, GL. */
   dispose() {
     this.renderer.setAnimationLoop(null);
-    window.removeEventListener('resize', this._onResize);
+    for (const [t, type, fn] of this._listeners) t.removeEventListener(type, fn);
+    this._ticks.clear();
+    this._hoverFns.clear();
+    this.clearLayers();
+    for (const g of [this.stage, this.fx]) { disposeTree(g); g.clear(); }
+    this._labels = [];
     this.controls.dispose();
-    this.composer.dispose?.();
-    this.pipComposer.dispose?.();
+    for (const c of [this.composer, this.pipComposer]) {
+      for (const pass of c.passes) pass.dispose?.();
+      c.dispose();
+    }
+    this._pipEl?.remove();
+    this._tipEl?.remove();
     this.renderer.dispose();
   }
 
@@ -250,13 +287,8 @@ export class AtlasScene {
   // internals
   // ---------------------------------------------------------------------------------------------
 
-  _size() {
-    return { w: this.canvas.clientWidth || window.innerWidth, h: this.canvas.clientHeight || window.innerHeight };
-  }
-
   _applyFrustum() {
-    const { w, h } = this._size();
-    const a = w / Math.max(1, h);
+    const a = this._w / this._h;
     const v = this._viewHalf;
     Object.assign(this.camera, { left: -v * a, right: v * a, top: v, bottom: -v });
     this.camera.updateProjectionMatrix();
@@ -280,17 +312,12 @@ export class AtlasScene {
     for (const e of this.layers.values()) this._pickables.push(...e.pickables);
   }
 
-  _disposeGroup(g) {
-    g.traverse((o) => {
-      o.geometry?.dispose?.();
-      if (o.material) { o.material.map?.dispose?.(); o.material.dispose?.(); }
-    });
-    g.clear();
-  }
-
   /** Floor grid with radial falloff, registration cross, and a depth ruler beside the tower. */
   _buildStage() {
-    this._disposeGroup(this.stage);
+    disposeTree(this.stage);
+    this.stage.clear();
+    this._labels = [];
+    this._labelKey = '';
     const L = this.layout;
     const { bounds } = L;
     const floorY = bounds.min.y - 1.5;
@@ -365,6 +392,7 @@ export class AtlasScene {
         const s = textSprite(String(i).padStart(2, '0'), { color: CSS.dim, height: 0.8, align: 'left' });
         s.position.set(rx + 0.85, y, rz - 0.85);
         this.stage.add(s);
+        this._labels.push({ sprite: s, aspect: s.scale.x / s.scale.y, px: LABEL_PX });
       }
     });
     const rg = new THREE.BufferGeometry();
@@ -375,6 +403,7 @@ export class AtlasScene {
     const cap = textSprite('DEPTH', { color: CSS.dim, height: 0.7, align: 'left', weight: 700 });
     cap.position.set(rx + 0.85, top + 0.9, rz - 0.85);
     this.stage.add(cap);
+    this._labels.push({ sprite: cap, aspect: cap.scale.x / cap.scale.y, px: LABEL_PX - 2 });
   }
 
   // DOM: PiP frame, hover tag ----------------------------------------------------------------------
@@ -399,8 +428,8 @@ export class AtlasScene {
 
   _layoutPipFrame() {
     if (!this._pipEl) return;
-    const { h } = this._size();
-    const r = this.pipRect();
+    const h = this._h;
+    const r = this._pip;
     Object.assign(this._pipEl.style, {
       left: `${r.x}px`, top: `${h - r.y - r.h}px`, width: `${r.w}px`, height: `${r.h}px`,
     });
@@ -427,17 +456,16 @@ export class AtlasScene {
   // picking --------------------------------------------------------------------------------------
 
   _viewAt(clientX, clientY) {
-    const rect = this.canvas.getBoundingClientRect();
-    const x = clientX - rect.left, y = clientY - rect.top;
-    const { h } = this._size();
-    const p = this.pipRect();
+    const x = clientX - this._rect.left, y = clientY - this._rect.top;
+    const w = this._w, h = this._h;
+    const p = this._pip;
     const inPip = this._pipActive() && x >= p.x && x <= p.x + p.w && (h - y) >= p.y && (h - y) <= p.y + p.h;
     if (inPip) {
       return { camera: this.pipCamera, pip: true,
         ndc: new THREE.Vector2(((x - p.x) / p.w) * 2 - 1, (((h - y) - p.y) / p.h) * 2 - 1) };
     }
     return { camera: this.camera, pip: false,
-      ndc: new THREE.Vector2((x / rect.width) * 2 - 1, -(y / rect.height) * 2 + 1) };
+      ndc: new THREE.Vector2((x / w) * 2 - 1, -(y / h) * 2 + 1) };
   }
 
   _pick(clientX, clientY) {
@@ -480,19 +508,23 @@ export class AtlasScene {
     if (!this._pointer.dirty) return;
     this._pointer.dirty = false;
     const hit = this._pointer.inside && !this._pointer.down ? this._pick(this._pointer.x, this._pointer.y).hit : null;
-    this.canvas.style.cursor = hit ? 'pointer' : '';
     const key = hit ? `${hit.layer}/${hit.unit}` : null;
     if (key !== this._hoverKey) {
       this._hoverKey = key;
+      this.canvas.style.cursor = hit ? 'pointer' : '';
       for (const fn of this._hoverFns) fn(hit);
     }
     const tip = this._tipEl;
     if (hit) {
-      const node = this.store.node(hit.layer);
-      tip.textContent = `${hit.layer}${hit.unit !== null ? ` · u${hit.unit}` : ''}  ${node ? node.kind : ''}`;
-      tip.style.transform = `translate(${this._pointer.x + 14}px, ${this._pointer.y + 12}px)`;
-      tip.classList.add('on');
-    } else {
+      if (key !== this._tipKey) {          // touch text / class only when the target changes
+        this._tipKey = key;
+        const node = this.store.node(hit.layer);
+        tip.textContent = `${hit.layer}${hit.unit !== null ? ` · u${hit.unit}` : ''}  ${node ? node.kind : ''}`;
+        tip.classList.add('on');
+      }
+      tip.style.transform = `translate(${this._pointer.x + 14}px, ${this._pointer.y + 12}px)`;   // compositor-only
+    } else if (this._tipKey !== null) {
+      this._tipKey = null;
       tip.classList.remove('on');
     }
   }
@@ -520,14 +552,14 @@ export class AtlasScene {
     }
     this.controls.update();
     this._updateHover();
+    this._updateLabelScale();
     for (const fn of this._ticks) {
       try { fn(dt, t); } catch (err) { console.error('[neuralmap] tick', err); }
     }
 
     const r = this.renderer;
-    const { w, h } = this._size();
     r.setScissorTest(false);
-    r.setViewport(0, 0, w, h);
+    r.setViewport(0, 0, this._w, this._h);
     this.composer.render(dt);
 
     if (this._pipActive()) this._renderPip(t, dt);
@@ -542,15 +574,17 @@ export class AtlasScene {
     cam.position.set(Math.cos(az) * Math.cos(el), Math.sin(el), Math.sin(az) * Math.cos(el))
       .multiplyScalar(CAM_DIST).add(this._pipTarget);
     cam.lookAt(this._pipTarget);
-    const p = this.pipRect();
+    const p = this._pip;
     const a = p.w / Math.max(1, p.h);
     const v = this._pipHalf;
-    Object.assign(cam, { left: -v * a, right: v * a, top: v, bottom: -v });
+    cam.left = -v * a; cam.right = v * a; cam.top = v; cam.bottom = -v;
     cam.updateProjectionMatrix();
 
     // isolate the selected layer
-    const hidden = [];
-    for (const o of [this.stage, this.fx]) if (o.visible) { o.visible = false; hidden.push(o); }
+    const hidden = this._hidden;
+    hidden.length = 0;
+    if (this.stage.visible) { this.stage.visible = false; hidden.push(this.stage); }
+    if (this.fx.visible) { this.fx.visible = false; hidden.push(this.fx); }
     for (const [id, e] of this.layers) if (id !== sel && e.object.visible) { e.object.visible = false; hidden.push(e.object); }
 
     const r = this.renderer;
@@ -559,10 +593,36 @@ export class AtlasScene {
     r.setScissorTest(true);
     this.pipComposer.render(dt);
     r.setScissorTest(false);
-    r.setViewport(0, 0, this._size().w, this._size().h);
+    r.setViewport(0, 0, this._w, this._h);
 
-    for (const o of hidden) o.visible = true;
+    for (let i = 0; i < hidden.length; i++) hidden[i].visible = true;
+    hidden.length = 0;
   }
+
+  /** Keep ruler labels a constant on-screen size (orthographic: world size = px * world-per-pixel). */
+  _updateLabelScale() {
+    if (!this._labels.length) return;
+    const zoom = this.camera.zoom;
+    if (zoom === this._lz && this._viewHalf === this._lv && this._h === this._lh && this._labelKey) return;
+    this._lz = zoom; this._lv = this._viewHalf; this._lh = this._h; this._labelKey = 'ok';
+    const worldPerPx = (2 * this._viewHalf) / (zoom * this._h);
+    for (const l of this._labels) {
+      const hgt = l.px * worldPerPx * (80 / 48);   // sprite texture is 80 px tall for ~48 px of glyph
+      l.sprite.scale.set(hgt * l.aspect, hgt, 1);
+    }
+  }
+}
+
+/** Dispose every geometry, material and texture under `root` (does not detach it). */
+export function disposeTree(root) {
+  root.traverse((o) => {
+    o.geometry?.dispose?.();
+    const mats = Array.isArray(o.material) ? o.material : o.material ? [o.material] : [];
+    for (const m of mats) {
+      for (const v of Object.values(m)) if (v && v.isTexture) v.dispose();
+      m.dispose?.();
+    }
+  });
 }
 
 export function fmtCount(n) {

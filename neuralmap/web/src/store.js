@@ -1,7 +1,28 @@
 // Single source of UI truth. Everything visual subscribes to its events:
-//   'graph'  detail: graph        'frame'  detail: frame (appended)
+//   'graph'  detail: graph
+//   'frame'  detail: {frame, live}   ONE frame appended by addFrame() (live stream). Animations such as
+//                                    signal-flow pulses should react to this event only, when detail.live.
+//   'frames' detail: {added, total}  a bulk load / gap fill via setFrames(): no per-frame animation
 //   'cursor' detail: {cursor, frame, follow}
-//   'select' detail: {layer, unit}            'roles' detail: {roles, topk}
+//   'select' detail: {layer, unit}
+//   'roles'  detail: {roles, topk}
+//
+// Memory policy (documented caps; frames themselves are never dropped):
+//   - scalars (act_mean, act_std, dead_frac, sat_frac, grad_norm, weight_norm, update_ratio), act_hist
+//     (32 ints) and attn scalars (entropy/diag/prev/first per head) are kept for every frame;
+//     identical hist_edges arrays are shared between consecutive frames.
+//   - unit_act is stored as a Float32Array and kept for the newest UNIT_ACT_FRAMES frames.
+//   - heavy payloads (feature_maps, attn.patterns: base64 thumbnails) are kept for the newest
+//     FULL_PAYLOAD_FRAMES frames. Trimmed frames carry `trimmed: {payload, units}` flags.
+//   Rough cost per frame and layer after trimming: ~0.4 KB, i.e. ~65 MB for 10k frames x 16 layers.
+
+export const FULL_PAYLOAD_FRAMES = 200;
+export const UNIT_ACT_FRAMES = 2000;
+
+const val = (f, layer, key) => {
+  const v = f.layers?.[layer]?.[key];
+  return v === undefined ? null : v;
+};
 
 export class Store extends EventTarget {
   constructor() {
@@ -16,6 +37,9 @@ export class Store extends EventTarget {
     this.follow = false;
     this.selection = { layer: null, unit: null };
     this._nodes = new Map();
+    this._series = new Map();       // layer -> Map(key -> [{step, v}]) (lazily created, appended in place)
+    this._trimPayload = 0;          // next frame index whose heavy payload may be trimmed
+    this._trimUnits = 0;            // next frame index whose unit_act may be trimmed
   }
 
   _emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
@@ -35,24 +59,103 @@ export class Store extends EventTarget {
 
   node(id) { return this._nodes.get(id) ?? null; }
 
-  /** Append a frame (kept in step order; duplicate steps replace the old frame). */
+  // frames ---------------------------------------------------------------------------------------
+
+  /** Append one (live) frame. Emits 'frame' {frame, live} and, when following, 'cursor'. */
   addFrame(f) {
-    if (!f || typeof f.step !== 'number') return;
-    const last = this.frames[this.frames.length - 1];
-    if (!last || f.step > last.step) {
-      this.frames.push(f);
-    } else {
-      let i = this.frames.length - 1;
-      while (i >= 0 && this.frames[i].step > f.step) i--;
-      if (i >= 0 && this.frames[i].step === f.step) this.frames[i] = f;
-      else { this.frames.splice(i + 1, 0, f); if (this.cursor > i) this.cursor++; }
-    }
-    this._emit('frame', f);
+    const r = this._insert(f);
+    if (!r) return;
+    this._trim();
+    this._emit('frame', { frame: f, live: this.live });
     if (this.follow || this.cursor < 0) this._moveCursor(this.frames.length - 1);
+    else if (r.index === this.cursor) this._moveCursor(this.cursor, true);   // current frame replaced
   }
 
+  /** Bulk load (initial frames, gap fills). Emits one 'frames' event and at most one 'cursor'. */
   setFrames(frames) {
-    for (const f of frames ?? []) this.addFrame(f);
+    let added = 0;
+    let touchedCursor = false;
+    for (const f of frames ?? []) {
+      const r = this._insert(f);
+      if (!r) continue;
+      added++;
+      if (r.index === this.cursor) touchedCursor = true;
+    }
+    if (!added) return;
+    this._trim();
+    this._emit('frames', { added, total: this.frames.length });
+    if (this.follow || this.cursor < 0) this._moveCursor(this.frames.length - 1, true);
+    else if (touchedCursor) this._moveCursor(this.cursor, true);
+  }
+
+  /** Insert keeping step order. Returns {index, replaced} or null for invalid input. */
+  _insert(f) {
+    if (!f || typeof f.step !== 'number') return null;
+    this._compact(f);
+    const fr = this.frames;
+    const last = fr[fr.length - 1];
+    if (!last || f.step > last.step) {
+      fr.push(f);
+      this._appendSeries(f);
+      return { index: fr.length - 1, replaced: false };
+    }
+    let i = fr.length - 1;
+    while (i >= 0 && fr[i].step > f.step) i--;
+    this._series.clear();                         // series no longer parallel; rebuilt lazily
+    if (i >= 0 && fr[i].step === f.step) {
+      fr[i] = f;
+      return { index: i, replaced: true };
+    }
+    fr.splice(i + 1, 0, f);
+    if (this.cursor > i) this.cursor++;
+    this._trimPayload = Math.min(this._trimPayload, i + 1);
+    this._trimUnits = Math.min(this._trimUnits, i + 1);
+    return { index: i + 1, replaced: false };
+  }
+
+  /** Normalise a frame for compact storage. */
+  _compact(f) {
+    const prev = this.frames[this.frames.length - 1];
+    for (const [id, st] of Object.entries(f.layers ?? {})) {
+      if (!st) continue;
+      if (Array.isArray(st.unit_act)) st.unit_act = Float32Array.from(st.unit_act, (x) => (x == null ? NaN : x));
+      const pe = prev?.layers?.[id]?.hist_edges;
+      const e = st.hist_edges;
+      if (pe && e && pe !== e && pe.length === e.length && e.every((x, k) => x === pe[k])) st.hist_edges = pe;
+    }
+  }
+
+  _trim() {
+    const n = this.frames.length;
+    for (; this._trimPayload < n - FULL_PAYLOAD_FRAMES; this._trimPayload++) {
+      const f = this.frames[this._trimPayload];
+      for (const st of Object.values(f.layers ?? {})) {
+        if (!st) continue;
+        if (st.feature_maps) st.feature_maps = null;
+        if (st.attn?.patterns) st.attn.patterns = null;
+      }
+      f.trimmed = { ...f.trimmed, payload: true };
+      this._nullSeries(this._trimPayload, 'feature_maps');   // attn is trimmed in place (same object)
+    }
+    for (; this._trimUnits < n - UNIT_ACT_FRAMES; this._trimUnits++) {
+      const f = this.frames[this._trimUnits];
+      for (const st of Object.values(f.layers ?? {})) if (st) st.unit_act = null;
+      f.trimmed = { ...f.trimmed, units: true };
+      this._nullSeries(this._trimUnits, 'unit_act');
+    }
+  }
+
+  _nullSeries(index, key) {
+    for (const lm of this._series.values()) {
+      const s = lm.get(key);
+      if (s && s[index]) s[index].v = null;
+    }
+  }
+
+  _appendSeries(f) {
+    for (const [layer, lm] of this._series) {
+      for (const [key, s] of lm) s.push({ step: f.step, v: val(f, layer, key) });
+    }
   }
 
   setRoles({ roles, topk } = {}) {
@@ -60,6 +163,8 @@ export class Store extends EventTarget {
     if (topk) this.topk = topk;
     this._emit('roles', { roles: this.roles, topk: this.topk });
   }
+
+  // cursor / selection -----------------------------------------------------------------------------
 
   /** Move the replay cursor. Landing on the newest frame of a live run re-enables follow. */
   setCursor(i) {
@@ -90,15 +195,34 @@ export class Store extends EventTarget {
 
   current() { return this.frames[this.cursor] ?? null; }
 
-  /** [{step, v}] across all frames for LayerStats[key] (v is null where missing). */
+  // queries ----------------------------------------------------------------------------------------
+
+  /**
+   * [{step, v}] across all frames for LayerStats[key] (v null where missing). The returned array is a
+   * stable, store-owned view that grows in place as frames arrive (O(1) amortised): treat it as read-only.
+   */
   history(layerId, key) {
-    return this.frames.map((f) => {
-      const v = f.layers?.[layerId]?.[key];
-      return { step: f.step, v: v === undefined ? null : v };
-    });
+    let lm = this._series.get(layerId);
+    if (!lm) { lm = new Map(); this._series.set(layerId, lm); }
+    let s = lm.get(key);
+    if (!s) {
+      s = this.frames.map((f) => ({ step: f.step, v: val(f, layerId, key) }));
+      lm.set(key, s);
+    }
+    return s;
   }
 
-  /** Alerts from frames[from..upto] (inclusive), default: everything up to the cursor. */
+  /** [{step, v}] of one sampled unit's mean |act| over frames that still carry unit_act. */
+  unitHistory(layerId, unitIndex) {
+    const out = [];
+    for (const f of this.frames) {
+      const ua = f.layers?.[layerId]?.unit_act;
+      if (ua && unitIndex < ua.length) out.push({ step: f.step, v: Number.isNaN(ua[unitIndex]) ? null : ua[unitIndex] });
+    }
+    return out;
+  }
+
+  /** Alerts from the last `window` frames up to `upto` (inclusive); default: everything up to the cursor. */
   alerts({ upto = this.cursor, window = Infinity } = {}) {
     const out = [];
     const lo = Math.max(0, upto - window + 1);

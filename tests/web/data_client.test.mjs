@@ -1,0 +1,155 @@
+// node --test tests/web/  — DataClient live-mode behaviour against a mock server (fetch + EventSource).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DataClient } from '../../neuralmap/web/src/data.js';
+
+const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
+
+/** A fake NeuralMap server: frame list, optional graph, controllable gap-fill responses. */
+function mockServer({ initial = 10, graph = { nodes: [] } } = {}) {
+  const srv = {
+    frames: Array.from({ length: initial }, (_, i) => ({ step: i, layers: {} })),
+    graph,
+    roles: { a: { role: 'r' } },
+    topk: { a: {} },
+    sources: [],
+    gate: null,            // when set: (from) => Promise resolved when the fill may answer
+    failFills: 0,          // number of /api/frames?from=N (N>0) requests to fail with 500
+    requests: [],
+  };
+  srv.publish = (live = true) => {
+    const f = { step: srv.frames.length, layers: {} };
+    srv.frames.push(f);
+    const es = srv.sources.at(-1);
+    if (live && es && !es.closed) es.emit('frame', f);
+    return f;
+  };
+  globalThis.fetch = async (url) => {
+    srv.requests.push(url);
+    const u = new URL(url, 'http://x');
+    const p = u.pathname;
+    const respond = (status, body) => ({ ok: status === 200, status, json: async () => body, text: async () => '' });
+    if (p === '/api/meta') return respond(200, { live: true });
+    if (p === '/api/graph') return srv.graph ? respond(200, srv.graph) : respond(404, { error: 'no graph yet' });
+    if (p === '/api/roles') return respond(200, srv.roles);
+    if (p === '/api/topk') return respond(200, srv.topk);
+    if (p === '/api/frames') {
+      const from = Number(u.searchParams.get('from') ?? 0);
+      if (from > 0 && srv.gate) await srv.gate(from);
+      if (from > 0 && srv.failFills > 0) { srv.failFills--; return respond(500, null); }
+      return respond(200, srv.frames.slice(from));
+    }
+    return respond(404, null);
+  };
+  globalThis.EventSource = class {
+    constructor(url) { this.url = url; this.l = {}; this.closed = false; srv.sources.push(this); }
+    addEventListener(t, f) { this.l[t] = f; }
+    close() { this.closed = true; }
+    emit(t, d) { this.l[t]?.({ data: JSON.stringify(d) }); }
+  };
+  srv.hello = () => srv.sources.at(-1).emit('hello', { live: true, frames: srv.frames.length });
+  return srv;
+}
+
+async function connected(srv, opts = {}) {
+  const c = new DataClient({ backoff: { min: 5, max: 20 }, ...opts });
+  const init = await c.init();
+  const got = [];
+  const status = [];
+  const graphs = [];
+  const roles = [];
+  c.connect({
+    onFrame: (f) => got.push(f.step),
+    onFrames: (b) => b.forEach((f) => got.push(f.step)),
+    onStatus: (s, info) => status.push([s, info]),
+    onGraph: (g) => graphs.push(g),
+    onRoles: (r) => roles.push(r),
+  });
+  return { c, init, got, status, graphs, roles };
+}
+
+test('frames overlapping a gap fill are delivered once and the counter stays aligned', async () => {
+  const srv = mockServer();
+  let release;
+  srv.gate = () => new Promise((r) => { release = r; });
+  const { c, got } = await connected(srv);
+  srv.publish(false);                  // published before the stream registered: only counted in hello
+  srv.hello();                         // starts a fill from 10 (blocked on the gate)
+  await tick();
+  srv.publish(true);                   // arrives on the stream while the fill is in flight: also in the fill
+  srv.publish(true);
+  release();
+  await tick(20);
+  assert.deepEqual(got, [10, 11, 12]);
+  assert.equal(c.nFrames, srv.frames.length);
+  c.close();
+});
+
+test('reconnect recovers frames published while disconnected', async () => {
+  const srv = mockServer();
+  const { c, got, status } = await connected(srv);
+  srv.hello();
+  srv.publish(true);
+  await tick();
+  // overlap: deliver a duplicate on the stream; it must not advance the counter
+  srv.sources.at(-1).emit('frame', srv.frames.at(-1));
+  assert.equal(c.nFrames, srv.frames.length);
+  srv.sources.at(-1).onerror();        // drop
+  srv.publish(false);
+  srv.publish(false);
+  await tick(30);                      // backoff (5 ms) -> new EventSource
+  assert.equal(srv.sources.length, 2);
+  srv.hello();
+  await tick(20);
+  assert.deepEqual(got, [10, 11, 12]);
+  assert.equal(c.nFrames, srv.frames.length);
+  assert.ok(status.some(([s]) => s === 'reconnecting'));
+  c.close();
+});
+
+test('a failed gap fill is retried with backoff; stream frames are held until it succeeds', async () => {
+  const srv = mockServer();
+  srv.failFills = 2;
+  const { c, got, status } = await connected(srv);
+  srv.publish(false);                  // gap: step 10 only reachable via the fill
+  srv.hello();
+  await tick(1);
+  srv.publish(true);                   // step 11 arrives while the fill keeps failing
+  await tick(1);
+  assert.deepEqual(got, [], 'nothing may be delivered out of order while the gap is open');
+  await tick(80);
+  assert.deepEqual(got, [10, 11]);
+  assert.equal(c.nFrames, srv.frames.length);
+  const degraded = status.filter(([s]) => s === 'degraded');
+  assert.equal(degraded.length, 2);
+  assert.equal(degraded[0][1].reason, 'gap-fill');
+  assert.ok(degraded[1][1].retryIn >= degraded[0][1].retryIn, 'backoff grows');
+  assert.ok(status.some(([s, i]) => s === 'live' && i.recovered));
+  c.close();
+});
+
+test('hello re-fetches a missing graph and refreshes roles/topk', async () => {
+  const srv = mockServer({ graph: null });
+  const { c, init, graphs, roles } = await connected(srv);
+  assert.equal(init.graph, null);
+  srv.graph = { nodes: [{ id: 'a' }] };
+  srv.hello();
+  await tick(10);
+  assert.equal(graphs.length, 1);
+  assert.equal(graphs[0].nodes[0].id, 'a');
+  assert.equal(roles.length, 1);
+  assert.deepEqual(roles[0].roles, srv.roles);
+  srv.hello();                         // graph now known: not fetched again, roles refreshed again
+  await tick(10);
+  assert.equal(graphs.length, 1);
+  assert.equal(roles.length, 2);
+  c.close();
+});
+
+test('token is appended to API requests and the stream URL', async () => {
+  const srv = mockServer();
+  const { c } = await connected(srv, { token: 't k' });
+  assert.ok(srv.requests.every((u) => u.includes('token=t%20k')));
+  assert.ok(srv.sources[0].url.endsWith('/api/stream?token=t%20k'));
+  c.close();
+});
