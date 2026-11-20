@@ -15,7 +15,7 @@ const BLOOM = { strength: 0.9, radius: 0.4, threshold: 0.15 };
 // The PiP magnifies one layer to fill its viewport, so the same bloom would wash its background; use a
 // tighter, weaker glow there so the field stays black.
 const PIP_BLOOM = { strength: 0.45, radius: 0.15, threshold: 0.3 };
-const LABEL_PX = 11;          // on-screen height (CSS px) of ruler label sprites, independent of zoom
+const LABEL_PX = 9;           // on-screen height (CSS px) of ruler label sprites, independent of zoom
 const PIP_FRACTION = 0.3;     // PiP width as a fraction of the viewport width
 const PIP_ASPECT = 4 / 3;
 const PIP_BG = C.bg;
@@ -24,17 +24,19 @@ const easeInOut = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) 
 /** Crisp monospace text as a camera-facing sprite. height = world units of the cap height box. */
 export function textSprite(text, { color = CSS.dim, height = 0.5, weight = 400, align = 'center' } = {}) {
   const px = 64;
+  const pad = Math.round(px * 0.3);           // room for bold overhang, ascenders and descenders
   const font = `${weight} ${px}px ${FONT}`;
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d');
   ctx.font = font;
-  const w = Math.ceil(ctx.measureText(text).width) + 16;
-  canvas.width = w;
-  canvas.height = px + 16;
-  ctx.font = font;
+  const m = ctx.measureText(text);
+  const inkW = Math.max(m.width, (m.actualBoundingBoxLeft ?? 0) + (m.actualBoundingBoxRight ?? m.width));
+  canvas.width = Math.ceil(inkW) + 2 * pad;
+  canvas.height = Math.round(px * 1.6);
+  ctx.font = font;                            // resizing the canvas resets the context state
   ctx.fillStyle = color;
   ctx.textBaseline = 'middle';
-  ctx.fillText(text, 8, canvas.height / 2);
+  ctx.fillText(text, pad + (m.actualBoundingBoxLeft ?? 0), canvas.height / 2);
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.minFilter = THREE.LinearFilter;
@@ -44,6 +46,7 @@ export function textSprite(text, { color = CSS.dim, height = 0.5, weight = 400, 
   s.scale.set(height * (canvas.width / canvas.height), height, 1);
   s.center.set(align === 'left' ? 0 : align === 'right' ? 1 : 0.5, 0.5);
   s.renderOrder = 10;
+  s.userData.capRatio = canvas.height / (px * 0.72);   // sprite height per unit of cap height
   return s;
 }
 
@@ -121,7 +124,7 @@ export class AtlasScene {
 
     // events -----------------------------------------------------------------------------------
     this._listeners = [
-      [window, 'resize', () => this.resize()],
+      [store, 'graph', () => this._syncPipLabel()],
       [canvas, 'pointerdown', (e) => this._onPointerDown(e)],
       [canvas, 'pointerup', (e) => this._onPointerUp(e)],
       [canvas, 'pointermove', (e) => this._onPointerMove(e)],
@@ -130,6 +133,16 @@ export class AtlasScene {
       [store, 'select', () => this._syncPipLabel()],
     ];
     for (const [t, type, fn] of this._listeners) t.addEventListener(type, fn);
+    // the canvas can be resized by panels (inspector/timeline), not only by the window
+    if (typeof ResizeObserver !== 'undefined') {
+      this._ro = new ResizeObserver(() => this.resize());
+      this._ro.observe(canvas);
+    } else {
+      this._listeners.push([window, 'resize', () => this.resize()]);
+      window.addEventListener('resize', this._listeners.at(-1)[2]);
+    }
+    // the object under a stationary pointer changes when the camera moves: re-pick on the next frame
+    this.controls.addEventListener('change', () => { if (this._pointer.inside) this._pointer.dirty = true; });
 
     this.raycaster = new THREE.Raycaster();
     this.timer = new THREE.Timer();
@@ -268,6 +281,7 @@ export class AtlasScene {
   dispose() {
     this.renderer.setAnimationLoop(null);
     for (const [t, type, fn] of this._listeners) t.removeEventListener(type, fn);
+    this._ro?.disconnect();
     this._ticks.clear();
     this._hoverFns.clear();
     this.clearLayers();
@@ -403,7 +417,7 @@ export class AtlasScene {
     const cap = textSprite('DEPTH', { color: CSS.dim, height: 0.7, align: 'left', weight: 700 });
     cap.position.set(rx + 0.85, top + 0.9, rz - 0.85);
     this.stage.add(cap);
-    this._labels.push({ sprite: cap, aspect: cap.scale.x / cap.scale.y, px: LABEL_PX - 2 });
+    this._labels.push({ sprite: cap, aspect: cap.scale.x / cap.scale.y, px: LABEL_PX - 1 });
   }
 
   // DOM: PiP frame, hover tag ----------------------------------------------------------------------
@@ -548,6 +562,7 @@ export class AtlasScene {
       this.camera.position.copy(this.controls.target).add(tw.offset);
       this.camera.zoom = THREE.MathUtils.lerp(tw.fromZoom, tw.toZoom, k);
       this.camera.updateProjectionMatrix();
+      if (this._pointer.inside) this._pointer.dirty = true;
       if (tw.t >= 1) this._tween = null;
     }
     this.controls.update();
@@ -607,7 +622,7 @@ export class AtlasScene {
     this._lz = zoom; this._lv = this._viewHalf; this._lh = this._h; this._labelKey = 'ok';
     const worldPerPx = (2 * this._viewHalf) / (zoom * this._h);
     for (const l of this._labels) {
-      const hgt = l.px * worldPerPx * (80 / 48);   // sprite texture is 80 px tall for ~48 px of glyph
+      const hgt = l.px * worldPerPx * (l.sprite.userData.capRatio ?? 1);   // l.px = cap height in CSS px
       l.sprite.scale.set(hgt * l.aspect, hgt, 1);
     }
   }

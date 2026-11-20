@@ -29,13 +29,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export class DataClient {
   /**
    * base: URL prefix (API mode) · token: appended as ?token= to API requests ·
-   * runPath: static mode run directory · backoff: reconnect / gap-fill retry backoff in ms (1 s -> 10 s)
+   * runPath: static mode run directory · backoff: reconnect / gap-fill retry backoff in ms (1 s -> 10 s) ·
+   * heldMax: cap on stream frames held while a gap fill is pending; beyond it they are dropped and the
+   *          fill simply runs again (the server still has them)
    */
-  constructor({ base = '', token = null, runPath = null, backoff = { min: 1000, max: 10000 } } = {}) {
+  constructor({ base = '', token = null, runPath = null, backoff = { min: 1000, max: 10000 }, heldMax = 5000 } = {}) {
     this.base = base.replace(/\/$/, '');
     this.token = token;
     this.runPath = runPath ? runPath.replace(/\/$/, '') : null;
     this.backoff = backoff;
+    this.heldMax = heldMax;
     this.live = false;
     this.nFrames = 0;            // position in the server's frame list (see header)
     this.lastStep = -Infinity;   // newest step delivered
@@ -153,6 +156,7 @@ export class DataClient {
         const from = this.nFrames;
         try {
           const missing = (await this._get(`/api/frames?from=${from}`)) ?? [];
+          if (this._closed) break;
           deliverBatch(missing);
           this.nFrames = Math.max(this.nFrames, from + missing.length);
           if (failed) onStatus('live', { recovered: true });
@@ -168,6 +172,7 @@ export class DataClient {
       filling = false;
       const pending = held;
       held = [];
+      if (this._closed) return;                    // never deliver after close()
       for (const f of pending) deliverOne(f);
     };
 
@@ -211,7 +216,9 @@ export class DataClient {
       es.addEventListener('frame', (ev) => {
         const f = parse(ev);
         if (!f) return;
-        if (filling) held.push(f); else deliverOne(f);
+        if (!filling) { deliverOne(f); return; }
+        held.push(f);
+        if (held.length > this.heldMax) { held = []; refill = true; }   // re-fetched by the next fill pass
       });
       es.onerror = () => {
         es.close();

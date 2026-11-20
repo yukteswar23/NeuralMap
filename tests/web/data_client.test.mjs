@@ -153,3 +153,35 @@ test('token is appended to API requests and the stream URL', async () => {
   assert.ok(srv.sources[0].url.endsWith('/api/stream?token=t%20k'));
   c.close();
 });
+
+test('nothing is delivered after close(), even when a pending fill completes', async () => {
+  const srv = mockServer();
+  let release;
+  srv.gate = () => new Promise((r) => { release = r; });
+  const { c, got } = await connected(srv);
+  srv.publish(false);
+  srv.hello();
+  await tick();
+  srv.publish(true);                   // held behind the fill
+  c.close();
+  release();
+  await tick(20);
+  assert.deepEqual(got, []);
+});
+
+test('held frames are capped; overflow is recovered by another fill pass', async () => {
+  const srv = mockServer();
+  let release;
+  srv.gate = () => new Promise((r) => { release = r; });
+  const { c, got } = await connected(srv, { heldMax: 3 });
+  srv.publish(false);
+  srv.hello();
+  await tick();
+  for (let i = 0; i < 6; i++) srv.publish(true);   // overflows the 3-frame hold
+  srv.gate = null;
+  release();
+  await tick(30);
+  assert.deepEqual(got, [10, 11, 12, 13, 14, 15, 16]);
+  assert.equal(c.nFrames, srv.frames.length);
+  c.close();
+});

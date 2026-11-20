@@ -37,7 +37,8 @@ export class Store extends EventTarget {
     this.follow = false;
     this.selection = { layer: null, unit: null };
     this._nodes = new Map();
-    this._series = new Map();       // layer -> Map(key -> [{step, v}]) (lazily created, appended in place)
+    this._series = new Map();       // layer -> Map(key -> [{step, v}]): lazily created, kept parallel to
+                                    // frames in place (append / overwrite / splice) so held views stay live
     this._trimPayload = 0;          // next frame index whose heavy payload may be trimmed
     this._trimUnits = 0;            // next frame index whose unit_act may be trimmed
   }
@@ -101,12 +102,13 @@ export class Store extends EventTarget {
     }
     let i = fr.length - 1;
     while (i >= 0 && fr[i].step > f.step) i--;
-    this._series.clear();                         // series no longer parallel; rebuilt lazily
     if (i >= 0 && fr[i].step === f.step) {
       fr[i] = f;
+      this._seriesAt(i, f, false);                 // update views in place (same array objects)
       return { index: i, replaced: true };
     }
     fr.splice(i + 1, 0, f);
+    this._seriesAt(i + 1, f, true);
     if (this.cursor > i) this.cursor++;
     this._trimPayload = Math.min(this._trimPayload, i + 1);
     this._trimUnits = Math.min(this._trimUnits, i + 1);
@@ -149,6 +151,16 @@ export class Store extends EventTarget {
     for (const lm of this._series.values()) {
       const s = lm.get(key);
       if (s && s[index]) s[index].v = null;
+    }
+  }
+
+  /** Keep every live history view parallel to `frames`: overwrite (replace) or splice (insert) one entry. */
+  _seriesAt(index, f, insert) {
+    for (const [layer, lm] of this._series) {
+      for (const [key, s] of lm) {
+        const e = { step: f.step, v: val(f, layer, key) };
+        if (insert) s.splice(index, 0, e); else s[index] = e;
+      }
     }
   }
 

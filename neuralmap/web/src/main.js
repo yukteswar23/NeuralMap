@@ -97,10 +97,19 @@ async function main() {
     for (const [id, v] of visuals) v.setState({ selected: store.selection.layer === id, hover: hover?.layer === id });
   };
 
+  const renderHud = (graph) => {
+    if (!graph) return;
+    document.title = `NeuralMap · ${graph.model_name}`;
+    $('hud').innerHTML = `<div class="brand">NEURALMAP</div>
+      <div class="model">${escapeHtml(graph.model_name)}</div>
+      <div class="sub">${graph.nodes.length} LAYERS · ${fmtCount(graph.param_count)} PARAMS · ${escapeHtml(graph.framework)}</div>`;
+  };
+
   let graphSig = null;
   const buildGraph = (graph) => {
+    renderHud(graph);                               // text (labels, params, framework) always refreshed
     const sig = graphSignature(graph);
-    if (sig === graphSig) return;                   // re-sent identical graph: keep scene and camera
+    if (sig === graphSig) return;                   // same structure: keep scene objects and camera
     graphSig = sig;
     scene.clearLayers();
     visuals.clear();
@@ -113,10 +122,6 @@ async function main() {
       visuals.set(node.id, v);
       scene.addLayerObject(node.id, v.group, v.pickables, null, v.dispose);
     }
-    document.title = `NeuralMap · ${graph.model_name}`;
-    $('hud').innerHTML = `<div class="brand">NEURALMAP</div>
-      <div class="model">${escapeHtml(graph.model_name)}</div>
-      <div class="sub">${graph.nodes.length} LAYERS · ${fmtCount(graph.param_count)} PARAMS · ${escapeHtml(graph.framework)}</div>`;
     restyle();
   };
 
@@ -125,7 +130,17 @@ async function main() {
     restyle();
     console.info('[neuralmap] select', e.detail.layer, e.detail.unit);
   });
-  const readout = () => { if (store.graph) setReadout(store, linkState); };
+  // Status precedence: RECONNECTING (until the next hello) > RECOVERING FRAMES (until the gap fill
+  // actually succeeds) > normal readout. Cursor/frames/hello updates never overwrite the warnings.
+  let degraded = null;
+  const readout = () => {
+    if (!store.graph || linkState === 'reconnecting') return;
+    if (degraded) {
+      setStatus('LIVE · RECOVERING FRAMES', 'warn', `${degraded.error} — retrying every ≤ ${(degraded.retryIn / 1000).toFixed(0)} s`);
+      return;
+    }
+    setReadout(store, linkState);
+  };
   store.addEventListener('cursor', readout);
   store.addEventListener('frames', readout);      // bulk loads / gap fills (no per-frame animation)
   scene.onHover((h) => { hover = h; restyle(); });
@@ -147,7 +162,7 @@ async function main() {
   else setStatus('WAITING FOR GRAPH…', 'info', 'the model has not run a forward pass yet');
   store.setFrames(init.frames);
   if (!init.live && store.frames.length) store.setCursor(store.frames.length - 1);   // replay opens on the final state
-  if (init.graph) setReadout(store, linkState);
+  readout();
 
   if (focusId && store.node(focusId)) store.select(focusId, null);
 
@@ -158,16 +173,18 @@ async function main() {
       onFrames: (batch) => store.setFrames(batch), // gap fill: one 'frames' event
       onRoles: (r) => store.setRoles(r),
       onStatus: (state, info) => {
+        if (state === 'degraded') { degraded = info; linkState = 'live'; readout(); return; }
+        if (state === 'live' && info.recovered) degraded = null;
         linkState = state;
         if (state === 'reconnecting') setStatus('RECONNECTING…', 'warn', `retry in ${(info.delay / 1000).toFixed(0)} s`);
-        else if (state === 'degraded') setStatus('LIVE · RECOVERING FRAMES', 'warn', `${info.error} — retry in ${(info.retryIn / 1000).toFixed(0)} s`);
-        else if (store.graph) setReadout(store, state);
+        else readout();
       },
     });
   }
 }
 
-/** Structural identity of a graph: same nodes (id/kind/units/depth) and edges => same scene. */
+/** Structural identity of a graph: same nodes (id/kind/units/depth) and edges => same scene objects.
+ *  Text-only fields (labels, param counts, framework) refresh the HUD without a rebuild. */
 function graphSignature(g) {
   if (!g) return '';
   const n = (g.nodes ?? []).map((x) => `${x.id}|${x.kind}|${x.n_units}|${x.depth}`).join(';');

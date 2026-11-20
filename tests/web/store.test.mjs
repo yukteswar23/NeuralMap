@@ -111,3 +111,19 @@ test('alerts window and selection', () => {
   s.select(null, 3);
   assert.deepEqual(s.selection, { layer: null, unit: null });
 });
+
+test('a held history view stays live across a replace and an out-of-order insert', () => {
+  const s = new Store();
+  s.setMeta({}, true);
+  s.setFrames([frame(0), frame(10), frame(30)]);
+  const h = s.history('a', 'grad_norm');
+  const g = frame(10);
+  g.layers.a.grad_norm = 99;
+  s.addFrame(g);                       // replace
+  s.addFrame(frame(20));               // out of order
+  s.setFrames([frame(5), frame(40)]);  // bulk with one out-of-order and one append
+  assert.equal(s.history('a', 'grad_norm'), h, 'same array instance');
+  assert.deepEqual(h.map((e) => e.step), [0, 5, 10, 20, 30, 40]);
+  assert.deepEqual(h.map((e) => e.v), [0, 10, 99, 40, 60, 80]);
+  assert.deepEqual(h.map((e) => e.step), s.frames.map((f) => f.step));
+});
