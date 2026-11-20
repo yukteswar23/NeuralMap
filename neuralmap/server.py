@@ -1,29 +1,40 @@
 """Atlas server: static web app + JSON API + Server-Sent Events (stdlib only, no torch)."""
 from __future__ import annotations
 
+import errno
 import getpass
+import hmac
 import json
+import logging
+import os
 import queue
 import socket
 import threading
 import time
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-_LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+from .protocol import clean
+
+log = logging.getLogger("neuralmap")
+
+_LOOPBACK = {"127.0.0.1", "localhost"}
 _TYPES = {
     ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
     ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
     ".json": "application/json", ".png": "image/png", ".svg": "image/svg+xml",
     ".woff2": "font/woff2",
 }
-_QUIET_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+_QUIET_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)
+_BIND_RETRY = {errno.EADDRINUSE, errno.EACCES, 10048, 10013}
+_COOKIE = "nm_token"
 _PING_EVERY = 15.0
 
 
 def _dumps(obj) -> str:
-    return json.dumps(obj, allow_nan=False)
+    return json.dumps(clean(obj), allow_nan=False)
 
 
 class MemorySource:
@@ -44,7 +55,7 @@ class MemorySource:
 
     def add_frame(self, f: dict) -> None:
         with self._lock:
-            self._frames.append(f)
+            self._frames.append(dict(f))
 
     def set_topk(self, d: dict) -> None:
         with self._lock:
@@ -56,7 +67,7 @@ class MemorySource:
 
     def set_meta(self, d: dict) -> None:
         with self._lock:
-            self._meta = d
+            self._meta = dict(d)
 
     def get_meta(self) -> dict:
         with self._lock:
@@ -81,12 +92,14 @@ class MemorySource:
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = False  # on Windows SO_REUSEADDR would let two servers share a port
+    # on Windows SO_REUSEADDR would let two servers share a port
+    allow_reuse_address = os.name != "nt"
 
 
 class _Handler(BaseHTTPRequestHandler):
     atlas: "AtlasServer"
     protocol_version = "HTTP/1.1"
+    timeout = 30  # socket timeout for ordinary requests (cleared for SSE)
 
     def log_message(self, *args):  # silence request logging
         pass
@@ -97,9 +110,22 @@ class _Handler(BaseHTTPRequestHandler):
         except _QUIET_ERRORS:
             pass
 
+    _cookie_token: str | None = None
+    _headers_sent = False
+
+    def end_headers(self):
+        self._headers_sent = True
+        super().end_headers()
+
+    def _common_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if self._cookie_token is not None:
+            self.send_header("Set-Cookie", f"{_COOKIE}={quote(self._cookie_token, safe='')}; HttpOnly; SameSite=Strict; Path=/")
+
     def _send(self, code: int, body: bytes, ctype: str, api: bool = False):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        self._common_headers()
         self.send_header("Content-Length", str(len(body)))
         if api:
             self.send_header("Cache-Control", "no-store")
@@ -114,13 +140,38 @@ class _Handler(BaseHTTPRequestHandler):
             self._route()
         except _QUIET_ERRORS:
             self.close_connection = True
+        except Exception:
+            log.exception("atlas request failed: %s", self.path)
+            self.close_connection = True
+            if not self._headers_sent:
+                try:
+                    self._json(500, {"error": "internal error"})
+                except Exception:
+                    pass
+
+    def _authorized(self, qs) -> bool:
+        tok = self.atlas.token
+        if tok is None:
+            return True
+        want = tok.encode()
+        q = qs.get("token", [None])[0]
+        if q is not None and hmac.compare_digest(q.encode(), want):
+            self._cookie_token = tok
+            return True
+        try:
+            c = SimpleCookie(self.headers.get("Cookie", ""))
+            if _COOKIE in c and hmac.compare_digest(unquote(c[_COOKIE].value).encode(), want):
+                return True
+        except Exception:
+            pass
+        return False
 
     def _route(self):
         atlas = self.atlas
         parts = urlsplit(self.path)
         qs = parse_qs(parts.query)
         path = unquote(parts.path)
-        if atlas.token is not None and qs.get("token", [None])[0] != atlas.token:
+        if not self._authorized(qs):
             return self._json(403, {"error": "forbidden"})
         src = atlas.source
         if path.startswith("/api/"):
@@ -148,6 +199,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _static(self, path: str):
         rel = "index.html" if path in ("/", "/index.html") else path.lstrip("/")
+        if "\\" in rel or ":" in rel or "\0" in rel or Path(rel).is_absolute():
+            return self._send(404, b"not found", "text/plain")
         root = self.atlas.web_root.resolve()
         try:
             f = (root / rel).resolve()
@@ -166,9 +219,11 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
+            self._common_headers()
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
+            self.connection.settimeout(None)
             hello = {"live": atlas.source.live, "frames": len(atlas.source.get_frames())}
             self.wfile.write(f"event: hello\ndata: {_dumps(hello)}\n\n".encode())
             self.wfile.flush()
@@ -185,8 +240,6 @@ class _Handler(BaseHTTPRequestHandler):
                 self.wfile.write(msg)
                 self.wfile.flush()
                 last = time.monotonic()
-        except _QUIET_ERRORS:
-            pass
         finally:
             atlas._unregister(q)
 
@@ -207,6 +260,7 @@ class AtlasServer:
         self._clients: list[queue.Queue] = []
         self._clients_lock = threading.Lock()
         self._stopping = threading.Event()
+        self._publish_warned = False
 
     def _register(self) -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=1000)
@@ -223,18 +277,22 @@ class AtlasServer:
         handler = type("Handler", (_Handler,), {"atlas": self})
         first = self.port
         last_err: OSError | None = None
-        for p in range(first, first + 11):
+        self._stopping.clear()
+        for p in ([0] if first == 0 else range(first, first + 11)):
             try:
                 self._httpd = _Server((self.host, p), handler)
             except OSError as e:
+                if e.errno not in _BIND_RETRY:
+                    raise OSError(f"cannot bind {self.host}:{p}: {e}") from e
                 last_err = e
                 continue
-            self.port = p
+            self.port = self._httpd.server_address[1]
             break
         else:
-            raise OSError(f"no free port in [{first}, {first + 10}]") from last_err
+            raise OSError(f"no free port in [{first}, {first + 10}] on {self.host} "
+                          f"(last error: {last_err})") from last_err
         shown = "127.0.0.1" if self.host in ("0.0.0.0", "::") else self.host
-        self.url = f"http://{shown}:{self.port}/" + (f"?token={self.token}" if self.token else "")
+        self.url = f"http://{shown}:{self.port}/" + (f"?token={quote(self.token, safe='')}" if self.token is not None else "")
         self._thread = threading.Thread(
             target=self._httpd.serve_forever, kwargs={"poll_interval": 0.1},
             daemon=True, name="neuralmap-atlas")
@@ -242,7 +300,13 @@ class AtlasServer:
         return self.url
 
     def publish(self, event: str, data: dict) -> None:
-        msg = f"event: {event}\ndata: {_dumps(data)}\n\n".encode()
+        try:
+            msg = f"event: {event}\ndata: {_dumps(data)}\n\n".encode()
+        except Exception:
+            if not self._publish_warned:
+                self._publish_warned = True
+                log.warning("atlas: dropping unserialisable %r event", event, exc_info=True)
+            return
         with self._clients_lock:
             clients = list(self._clients)
         for q in clients:
