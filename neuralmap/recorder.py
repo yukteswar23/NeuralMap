@@ -64,8 +64,9 @@ class Recorder:
     def write_graph(self, graph: Graph) -> None:
         self._write_json("graph.json", to_dict(graph))
 
-    def write_frame(self, frame: Frame) -> None:
-        line = json.dumps(to_dict(frame), allow_nan=False).encode("utf-8") + b"\n"
+    def write_frame(self, frame: Frame | dict) -> None:
+        d = frame if isinstance(frame, dict) else to_dict(frame)
+        line = json.dumps(d, allow_nan=False).encode("utf-8") + b"\n"
         with self._lock:
             self._frames.write(line)
             self._frames.flush()
