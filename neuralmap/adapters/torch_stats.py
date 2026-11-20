@@ -39,11 +39,11 @@ def per_sample_units(act: Tensor, kind: str) -> Tensor:
 
 def flat_values(act: Tensor, max_values: int = 65536) -> Tensor:
     with torch.no_grad():
-        v = act.detach().float().reshape(-1)
+        v = act.detach().reshape(-1)
         n = v.numel()
         if n > max_values:
             v = v[:: math.ceil(n / max_values)]
-        return v
+        return v.float()
 
 
 def init_hist_edges(values: Tensor, bins: int = 32) -> list[float]:
@@ -76,45 +76,39 @@ def activation_stats(act: Tensor, kind: str, sampled: list[int], edges: list[flo
 
         v = flat_values(act)
         finite = torch.isfinite(v)
-        nonfinite = not bool(finite.all().cpu())
-        if nonfinite:
-            v = torch.where(finite, v, torch.zeros_like(v))
+        # whole-tensor check via the per-sample reduction (mean/amax propagate NaN/inf)
+        nf = (~finite).any() | (~torch.isfinite(ps_all)).any()
+        v = torch.where(finite, v, torch.zeros_like(v))
         if edges is None:
             edges = init_hist_edges(v)
-        hist = histogram(v, edges)
+        lo, hi = float(edges[0]), float(edges[-1])
+        hist_t = torch.histc(v.clamp(lo, hi), bins=len(edges) - 1, min=lo, max=hi)
 
         if saturating == "tanh":
             sat = (v.abs() > 0.97).float().mean()
         elif saturating == "sigmoid":
             sat = ((v < 0.015) | (v > 0.985)).float().mean()
         else:
-            sat = None
-
+            sat = v.new_zeros(())
         if ps.numel():
             dead = (ps.abs().amax(dim=0) < 1e-6).float().mean()
             unit = ps.abs().mean(dim=0)
         else:
-            dead, unit = None, None
+            dead, unit = v.new_zeros(()), v.new_zeros(0)
 
-        scal = [v.mean(), v.std(unbiased=False)]
-        if sat is not None:
-            scal.append(sat)
-        if dead is not None:
-            scal.append(dead)
-        vals = torch.stack(scal).cpu().tolist()
-        mean, std = vals[0], vals[1]
-        k = 2
-        sat_f = 0.0
-        if sat is not None:
-            sat_f = float(vals[k]); k += 1
-        dead_f = float(vals[k]) if dead is not None else 0.0
-        unit_l = [float(x) for x in unit.cpu().tolist()] if unit is not None else []
+        scal = torch.stack([v.mean(), v.std(unbiased=False), sat, dead, nf.float()])
+        out = torch.cat([scal, hist_t, unit]).cpu().tolist()
+        mean, std, sat_f, dead_f, nf_f = out[:5]
+        nb = len(edges) - 1
+        hist = [int(round(x)) for x in out[5:5 + nb]]
+        unit_l = [float(x) for x in out[5 + nb:]]
+        nonfinite = bool(nf_f)
 
         st = LayerStats(
             act_mean=None if nonfinite else float(mean),
             act_std=None if nonfinite else float(std),
             act_hist=hist, hist_edges=list(edges),
-            dead_frac=dead_f, sat_frac=sat_f, unit_act=unit_l,
+            dead_frac=float(dead_f), sat_frac=float(sat_f), unit_act=unit_l,
             nonfinite=nonfinite,
         )
         return st, list(edges), ps
@@ -122,11 +116,11 @@ def activation_stats(act: Tensor, kind: str, sampled: list[int], edges: list[flo
 
 def feature_maps(act: Tensor, sampled: list[int], max_maps: int = 8) -> list[str]:
     with torch.no_grad():
-        a = act.detach().float()
+        a = act.detach()
         chans = [c for c in sampled if 0 <= c < a.shape[1]][:max_maps]
         if not chans:
             return []
-        m = a[0].index_select(0, torch.as_tensor(chans, dtype=torch.long, device=a.device))
+        m = a[0].index_select(0, torch.as_tensor(chans, dtype=torch.long, device=a.device)).float()
         m = torch.nan_to_num(m, nan=0.0, posinf=0.0, neginf=0.0)
         m = F.adaptive_avg_pool2d(m, (16, 16)).cpu().numpy()
         return [encode_u8_16x16(x) for x in m]

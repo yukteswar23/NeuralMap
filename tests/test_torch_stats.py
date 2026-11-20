@@ -50,3 +50,40 @@ def test_attention_summary_previous_token():
 def test_attention_non_square():
     s = attention_summary(torch.full((1, 3, 5), 0.2))
     assert len(s["diag"]) == 1 and len(s["prev"]) == 1
+
+
+def test_sigmoid_saturation():
+    t = torch.full((8, 4), 0.995)
+    st, _, _ = activation_stats(t, "activation", [0, 1, 2, 3], None, saturating="sigmoid")
+    assert st.sat_frac == 1.0
+    st, _, _ = activation_stats(torch.full((8, 4), 0.5), "activation", [0, 1, 2, 3], None, saturating="sigmoid")
+    assert st.sat_frac == 0.0
+
+
+def test_nonfinite_skipped_by_stride():
+    a = torch.randn(300, 300)  # 90000 > 65536 -> stride 2
+    a[1, 1] = float("nan")      # flat index 301, odd -> skipped
+    st, _, _ = activation_stats(a, "linear", list(range(300)), None)
+    assert st.nonfinite and st.act_mean is None
+
+
+def test_fp16_input():
+    a = torch.randn(4, 3, 8, 8).half()
+    st, e, ps = activation_stats(a, "conv", [0, 1, 2], None)
+    assert not st.nonfinite and ps.dtype == torch.float32 and sum(st.act_hist) == 4 * 3 * 64
+    assert len(feature_maps(a, [0, 1, 2])) == 3
+
+
+def test_edges_reused_and_clamped():
+    e = [-1.0 + 2.0 * i / 32 for i in range(33)]
+    st, e2, _ = activation_stats(torch.full((4, 4), 5.0), "linear", [0, 1, 2, 3], e)
+    assert e2 == e and st.hist_edges == e
+    assert st.act_hist[-1] == 16 and sum(st.act_hist) == 16
+    h = histogram(torch.tensor([-9.0, 9.0, 0.0]), e)
+    assert h[0] == 1 and h[-1] == 1 and sum(h) == 3
+
+
+def test_attention_non_square_values():
+    s = attention_summary(torch.full((1, 3, 5), 0.2))
+    assert abs(s["first"][0] - 0.2) < 1e-6 and abs(s["diag"][0] - 0.2) < 1e-6
+    assert abs(s["prev"][0] - 0.2) < 1e-6 and abs(s["entropy"][0] - 1.0) < 1e-5
