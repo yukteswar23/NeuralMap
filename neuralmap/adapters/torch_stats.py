@@ -22,19 +22,19 @@ def select_units(n_units: int, k: int = 128) -> list[int]:
 
 
 def per_sample_units(act: Tensor, kind: str) -> Tensor:
-    """-> (B, n_units) float32."""
+    """-> (B, n_units) float32. Reduces in native dtype; upcasts only the small result."""
     with torch.no_grad():
-        a = act.detach().float()
+        a = act.detach()
         if a.ndim == 0:
-            return a.reshape(1, 1)
+            return a.reshape(1, 1).float()
         if a.ndim == 1:
-            return a.unsqueeze(0)
+            return a.unsqueeze(0).float()
         if a.ndim == 2:
-            return a
+            return a.float()
         if kind == "conv":
-            return a.flatten(2).mean(dim=2)
+            return a.flatten(2).mean(dim=2, dtype=torch.float32)
         a = a.reshape(a.shape[0], -1, a.shape[-1])
-        return a.amax(dim=1)
+        return a.amax(dim=1).float()
 
 
 def flat_values(act: Tensor, max_values: int = 65536) -> Tensor:
@@ -59,12 +59,15 @@ def init_hist_edges(values: Tensor, bins: int = 32) -> list[float]:
         return [float(x) for x in np.linspace(lo, r, bins + 1)]
 
 
+def _hist_tensor(values: Tensor, edges: list[float]) -> Tensor:
+    lo, hi = float(edges[0]), float(edges[-1])
+    v = values.detach().float().reshape(-1).clamp(lo, hi)
+    return torch.histc(v, bins=len(edges) - 1, min=lo, max=hi)
+
+
 def histogram(values: Tensor, edges: list[float]) -> list[int]:
     with torch.no_grad():
-        lo, hi = float(edges[0]), float(edges[-1])
-        v = values.detach().float().reshape(-1).clamp(lo, hi)
-        h = torch.histc(v, bins=len(edges) - 1, min=lo, max=hi)
-        return [int(x) for x in h.round().cpu().tolist()]
+        return [int(x) for x in _hist_tensor(values, edges).round().cpu().tolist()]
 
 
 def activation_stats(act: Tensor, kind: str, sampled: list[int], edges: list[float] | None,
@@ -76,17 +79,15 @@ def activation_stats(act: Tensor, kind: str, sampled: list[int], edges: list[flo
 
         v = flat_values(act)
         finite = torch.isfinite(v)
-        # whole-tensor check via the per-sample reduction (mean/amax propagate NaN/inf)
-        nf = (~finite).any() | (~torch.isfinite(ps_all)).any()
+        nf = ~torch.isfinite(act.detach()).all()  # whole tensor, native dtype, bool mask only
         v = torch.where(finite, v, torch.zeros_like(v))
         if edges is None:
             edges = init_hist_edges(v)
-        lo, hi = float(edges[0]), float(edges[-1])
-        hist_t = torch.histc(v.clamp(lo, hi), bins=len(edges) - 1, min=lo, max=hi)
+        hist_t = _hist_tensor(v, edges)
 
         if saturating == "tanh":
             sat = (v.abs() > 0.97).float().mean()
-        elif saturating == "sigmoid":
+        elif saturating == "sigmoid":  # NaN->0 may count as saturated; nonfinite is flagged anyway
             sat = ((v < 0.015) | (v > 0.985)).float().mean()
         else:
             sat = v.new_zeros(())

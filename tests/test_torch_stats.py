@@ -47,11 +47,6 @@ def test_attention_summary_previous_token():
     u = attention_summary(torch.full((1, 2, T, T), 1.0 / T))
     assert all(abs(x - 1.0) < 1e-4 for x in u["entropy"]) and len(u["patterns"]) == 2
 
-def test_attention_non_square():
-    s = attention_summary(torch.full((1, 3, 5), 0.2))
-    assert len(s["diag"]) == 1 and len(s["prev"]) == 1
-
-
 def test_sigmoid_saturation():
     t = torch.full((8, 4), 0.995)
     st, _, _ = activation_stats(t, "activation", [0, 1, 2, 3], None, saturating="sigmoid")
@@ -87,3 +82,10 @@ def test_attention_non_square_values():
     s = attention_summary(torch.full((1, 3, 5), 0.2))
     assert abs(s["first"][0] - 0.2) < 1e-6 and abs(s["diag"][0] - 0.2) < 1e-6
     assert abs(s["prev"][0] - 0.2) < 1e-6 and abs(s["entropy"][0] - 1.0) < 1e-5
+
+
+def test_neg_inf_skipped_by_stride_3d():
+    a = torch.randn(4, 20000, 1)  # 80000 elems -> stride 2
+    a[0, 1, 0] = float("-inf")     # flat index 1, skipped; amax ignores -inf
+    st, _, _ = activation_stats(a, "linear", [0], None)
+    assert st.nonfinite
