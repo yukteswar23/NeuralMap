@@ -63,6 +63,43 @@ export class DataClient {
     return res.json();
   }
 
+  probeUrl(name) {
+    return this.isStatic ? `${this.runPath}/probe/${name}` : this.url(`/api/probe/${name.replace(/\.json$/, '')}`);
+  }
+
+  async probeMeta() {
+    const url = this.isStatic ? `${this.runPath}/probe/meta.json` : '/api/probe/meta';
+    return this._get(url, { optional: true });
+  }
+
+  async probeText() {
+    const url = this.isStatic ? `${this.runPath}/probe/text.json` : '/api/probe/text';
+    return this._get(url, { optional: true });
+  }
+
+  async annotations() {
+    if (this.isStatic) return this._get(`${this.runPath}/annotations.ndjson`, { optional: true, text: true }).then((t) => t ? parseNdjson(t) : []);
+    return (await this._get('/api/annotations', { optional: true }))?.annotations ?? [];
+  }
+
+  async ask(question) {
+    if (this.isStatic) throw new Error('Ask is available only from a live NeuralMap server');
+    return this._post('/api/ask', { question });
+  }
+
+  async addAnnotation(payload) {
+    if (this.isStatic) throw new Error('Recorded static runs are read-only');
+    return (await this._post('/api/annotations', payload)).annotation;
+  }
+
+  async _post(path, payload) {
+    const url = this.url(path);
+    const res = await fetch(url, { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    let data = null; try { data = await res.json(); } catch {}
+    if (!res.ok) throw new Error(data?.error ?? `${res.status} ${url}`);
+    return data;
+  }
+
   /** Census transport for this run (API: /api/census*, static: <run>/census/*). */
   censusSource() {
     return censusSource({ base: this.base, token: this.isStatic ? null : this.token, runPath: this.runPath });

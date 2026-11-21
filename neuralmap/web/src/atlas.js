@@ -176,6 +176,7 @@ export class Atlas {
     this.layerFilter = null;
     this.hover = -1;
     this.selected = -1;
+    this.highlights = [];
     this.active = true;
     this.stats = { pickMs: [], renders: 0 };
     this._fns = { hover: new Set(), select: new Set(), view: new Set() };
@@ -410,6 +411,12 @@ export class Atlas {
     this.selected = Number.isInteger(i) && i >= 0 && i < this._n ? i : -1;
     this._updateMarks();
     this._updateTrail();
+  }
+
+  /** Temporary rows highlighted by image support or annotation pins. */
+  setHighlights(rows = []) {
+    this.highlights = [...new Set(rows.filter((i) => Number.isInteger(i) && i >= 0 && i < this._n))].slice(0, 2000);
+    this._updateMarks();
   }
 
   /** Draw aggregate cluster-to-cluster edge-score bundles above a fractional threshold. */
@@ -740,10 +747,18 @@ export class Atlas {
   }
 
   _updateMarks() {
-    const pos = this.markGeom.getAttribute('position'), col = this.markGeom.getAttribute('aColor');
+    const needed = 2 + this.highlights.length;
+    let pos = this.markGeom.getAttribute('position'), col = this.markGeom.getAttribute('aColor');
+    if (pos.count < needed) {
+      this.markGeom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3 * needed), 3));
+      this.markGeom.setAttribute('aColor', new THREE.BufferAttribute(new Float32Array(3 * needed), 3));
+      for (const name of ['aShape', 'aLayer']) this.markGeom.setAttribute(name, new THREE.BufferAttribute(new Float32Array(needed), 1));
+      pos = this.markGeom.getAttribute('position'); col = this.markGeom.getAttribute('aColor');
+    }
     const P = this.geometry.getAttribute('position');
     let count = 0;
-    for (const [i, c] of [[this.hover, this.theme.accent], [this.selected, this.theme.ink]]) {
+    const marked = [[this.hover, this.theme.accent], [this.selected, this.theme.ink], ...this.highlights.map((i) => [i, this.theme.accent])];
+    for (const [i, c] of marked) {
       if (i < 0 || !P || i >= this._n) continue;
       pos.array.set([P.array[3 * i], P.array[3 * i + 1], P.array[3 * i + 2]], 3 * count);
       col.array.set(hex3(c), 3 * count);

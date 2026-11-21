@@ -19,6 +19,8 @@ import { applyTheme, initialTheme, nextTheme, themeEvents, tokens } from './them
 import { CensusStore } from './census.js';
 import { Atlas, mountAtlasPanel } from './atlas.js';
 import { mountAtlasInteractions, neuronRow } from './atlasui.js';
+import { mountImagePanel } from './imagepanel.js';
+import { mountAskPanel } from './askpanel.js';
 
 const params = new URLSearchParams(location.search);
 const token = params.get('token');
@@ -82,6 +84,7 @@ async function main() {
   let pulseCount = 0;                               // number of pulses emitted (automation / tests)
   const census = new CensusStore(client.censusSource());
   let atlas = null;
+  let auxiliaryPanels = false;
   let view = 'arch';
   window.neuralmap = { store, scene, client, player, glyphs, hud, timeline, inspector, applyTheme, census, get flow() { return flow; }, get pulses() { return pulseCount; }, get atlas() { return atlas; }, get view() { return view; } };   // debugging / automation
 
@@ -111,6 +114,11 @@ async function main() {
       atlas = new Atlas($('neurons'), census, tokens());
       mountAtlasPanel($('atlas-panel'), $('atlas-info'), atlas);
       mountAtlasInteractions($('atlas-ui'), atlas, census, store, client);
+      if (!auxiliaryPanels) {
+        auxiliaryPanels = true;
+        mountImagePanel($('image-panel'), atlas, census, store, client).catch((err) => console.warn('[neuralmap] image panel', err));
+        mountAskPanel($('ask-panel'), atlas, store, client).catch((err) => console.warn('[neuralmap] Ask panel', err));
+      }
       atlas.on('select', (d) => {
         store.selectNeuron(d.neuron >= 0 ? `${d.layer}:${d.index}` : null);
         console.info('[neuralmap] neuron', d.neuron >= 0 ? `${d.layer}:${d.index}` : 'none');

@@ -247,3 +247,22 @@ test('census: SSE `census` events reach onCensus, and censusSource() shares base
   assert.equal(urls[1], 'runs/x/census/index.json');
   c.close();
 });
+
+test('W4 probe, Ask and annotations transports preserve token and JSON bodies', async () => {
+  const calls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    calls.push([url, options]);
+    const body = url.includes('annotations') && options.method !== 'POST' ? { annotations: [{ id: 'a' }] }
+      : url.includes('annotations') ? { annotation: { id: 'b' } }
+        : url.includes('ask') ? { answer: 'ok', tool_calls: [], annotations: [] }
+          : { input_kind: 'image' };
+    return { ok: true, status: 200, url, json: async () => body };
+  };
+  const c = new DataClient({ token: 'secret' });
+  assert.equal((await c.probeMeta()).input_kind, 'image');
+  assert.deepEqual(await c.annotations(), [{ id: 'a' }]);
+  assert.equal((await c.ask('why?')).answer, 'ok');
+  assert.equal((await c.addAnnotation({ target: { kind: 'run' }, text: 'note' })).id, 'b');
+  assert.deepEqual(calls.map((x) => x[0]), ['/api/probe/meta?token=secret', '/api/annotations?token=secret', '/api/ask?token=secret', '/api/annotations?token=secret']);
+  assert.equal(JSON.parse(calls[2][1].body).question, 'why?');
+});
