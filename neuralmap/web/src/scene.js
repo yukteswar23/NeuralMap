@@ -487,8 +487,8 @@ export class AtlasScene {
     if (!this._pipEl) return;
     const h = this._h;
     const r = this._pip;
-    Object.assign(this._pipEl.style, {
-      left: `${r.x}px`, top: `${h - r.y - r.h}px`, width: `${r.w}px`, height: `${r.h}px`,
+    Object.assign(this._pipEl.style, {   // the frame is fixed-positioned: add the canvas's own page offset
+      left: `${this._rect.left + r.x}px`, top: `${this._rect.top + h - r.y - r.h}px`, width: `${r.w}px`, height: `${r.h}px`,
     });
   }
 

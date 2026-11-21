@@ -1,13 +1,16 @@
 // Entry point: wire DataClient -> Store -> AtlasScene, build one glyph per layer plus the signal flow,
-// and drive them from the store's cursor.
+// drive them from the store's cursor, and mount the HUD (top-left), timeline (bottom) and inspector (right).
 
 import { DataClient, HttpError } from './data.js';
 import { Store } from './store.js';
 import { computeLayout } from './layout.js';
-import { AtlasScene, fmtCount } from './scene.js';
+import { AtlasScene } from './scene.js';
 import { createGlyph } from './glyphs.js';
 import { SignalFlow } from './flow.js';
 import { shouldPulse } from './pulse.js';
+import { Hud } from './hud.js';
+import { Timeline } from './timeline.js';
+import { Inspector } from './inspector.js';
 
 const params = new URLSearchParams(location.search);
 const token = params.get('token');
@@ -16,7 +19,6 @@ const focusId = params.get('select');
 const startStep = params.has('step') ? Number(params.get('step')) : null;
 const autoplay = params.get('play') === '1';
 
-const PLAY_FPS = 8;                 // replay "play" advances the cursor at ~8 frames/s (brief)
 const ALERT_WINDOW = 5;             // an alert stays active for the 5 frames up to the cursor (brief)
 
 const $ = (id) => document.getElementById(id);
@@ -37,37 +39,9 @@ function setStatus(text, kind = 'info', detail = '') {
   }
 }
 
-// readout in the status line once data flows (the full HUD arrives in Task 12)
-function setReadout(store, state, playing) {
-  const f = store.current();
-  const mode = store.live ? (state === 'live' ? 'LIVE' : state.toUpperCase()) : (playing ? 'PLAYING' : 'REPLAY');
-  const step = f ? `STEP ${f.step}` : 'NO FRAMES';
-  statusEl.className = `status readout ${store.live && state === 'live' ? 'live' : ''}`;
-  statusEl.innerHTML = '';
-  for (const v of [mode, step, `${store.frames.length} FRAMES`]) {
-    const s = document.createElement('span');
-    s.textContent = v;
-    statusEl.appendChild(s);
-  }
-}
-
-/** Replay transport: advances the cursor at PLAY_FPS; each step is a 'user' cursor move (pulses). */
-class Player {
-  constructor(store) { this.store = store; this.timer = null; this.onChange = () => {}; }
-  get playing() { return this.timer !== null; }
-  play() {
-    if (this.playing || !this.store.frames.length) return;
-    if (this.store.cursor >= this.store.frames.length - 1) this.store.setCursor(0);
-    this.timer = setInterval(() => {
-      const s = this.store;
-      if (s.cursor >= s.frames.length - 1) { this.pause(); return; }
-      s.setCursor(s.cursor + 1);
-    }, 1000 / PLAY_FPS);
-    this.onChange();
-  }
-  pause() { if (this.timer) { clearInterval(this.timer); this.timer = null; this.onChange(); } }
-  toggle() { if (this.playing) this.pause(); else this.play(); }
-}
+// Once data flows the HUD carries mode / step / frames; the centre status line is only for
+// loading, warnings and errors.
+const hideStatus = () => { if (statusEl.className !== 'status hidden') { statusEl.className = 'status hidden'; statusEl.innerHTML = ''; } };
 
 // ------------------------------------------------------------------------------------------------
 
@@ -75,13 +49,16 @@ async function main() {
   const store = new Store();
   const scene = new AtlasScene($('atlas'), store);
   const client = new DataClient({ token, runPath });
-  const player = new Player(store);
+  const hud = new Hud($('hud'), store);
+  const timeline = new Timeline($('timeline'), store);
+  const inspector = new Inspector($('inspector'), store);
+  const player = timeline.player;
   const glyphs = new Map();
   let flow = null;
   let hover = null;
   let linkState = runPath ? 'replay' : 'connecting';
   let pulseCount = 0;                               // number of pulses emitted (automation / tests)
-  window.neuralmap = { store, scene, client, player, glyphs, get flow() { return flow; }, get pulses() { return pulseCount; } };   // debugging / automation
+  window.neuralmap = { store, scene, client, player, glyphs, hud, timeline, inspector, get flow() { return flow; }, get pulses() { return pulseCount; } };   // debugging / automation
 
   const restyle = () => {
     for (const [id, g] of glyphs) {
@@ -107,11 +84,7 @@ async function main() {
   };
 
   const renderHud = (graph) => {
-    if (!graph) return;
-    document.title = `NeuralMap · ${graph.model_name}`;
-    $('hud').innerHTML = `<div class="brand">NEURALMAP</div>
-      <div class="model">${escapeHtml(graph.model_name)}</div>
-      <div class="sub">${graph.nodes.length} LAYERS · ${fmtCount(graph.param_count)} PARAMS · ${escapeHtml(graph.framework)}</div>`;
+    if (graph) document.title = `NeuralMap · ${graph.model_name}`;
   };
 
   let graphSig = null;
@@ -153,14 +126,16 @@ async function main() {
   // actually succeeds) > normal readout. Cursor/frames/hello updates never overwrite the warnings.
   let degraded = null;
   const readout = () => {
+    hud.setLink(degraded ? 'degraded' : linkState);
+    hud.setPlaying(player.playing);
     if (!store.graph || linkState === 'reconnecting') return;
     if (degraded) {
       setStatus('LIVE · RECOVERING FRAMES', 'warn', `${degraded.error} — retrying every ≤ ${(degraded.retryIn / 1000).toFixed(0)} s`);
       return;
     }
-    setReadout(store, linkState, player.playing);
+    hideStatus();
   };
-  player.onChange = readout;
+  timeline.onChange(readout);
 
   store.addEventListener('cursor', (e) => {
     const { frame } = e.detail;
@@ -219,7 +194,7 @@ async function main() {
         if (state === 'degraded') { degraded = info; linkState = 'live'; readout(); return; }
         if (state === 'live' && info.recovered) degraded = null;
         linkState = state;
-        if (state === 'reconnecting') setStatus('RECONNECTING…', 'warn', `retry in ${(info.delay / 1000).toFixed(0)} s`);
+        if (state === 'reconnecting') { hud.setLink('reconnecting'); setStatus('RECONNECTING…', 'warn', `retry in ${(info.delay / 1000).toFixed(0)} s`); }
         else readout();
       },
     });
@@ -233,10 +208,6 @@ function graphSignature(g) {
   const n = (g.nodes ?? []).map((x) => `${x.id}|${x.kind}|${x.n_units}|${x.depth}`).join(';');
   const e = (g.edges ?? []).map((x) => `${x.src}>${x.dst}:${x.kind}`).join(';');
   return `${g.model_name}#${n}#${e}`;
-}
-
-function escapeHtml(s) {
-  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 main().catch((err) => {

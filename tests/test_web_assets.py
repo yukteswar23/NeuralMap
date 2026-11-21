@@ -18,6 +18,9 @@ def test_index_and_importmap():
     html = (WEB / "index.html").read_text(encoding="utf-8")
     assert '"three": "./vendor/three.module.js"' in html and 'src="./src/main.js"' in html
     assert "http://" not in html and "https://" not in html      # fully offline
+    assert 'href="./src/style.css"' in html and (WEB / "src" / "style.css").is_file()
+    for mod in ("hud.js", "timeline.js", "inspector.js", "charts.js", "series.js"):
+        assert (WEB / "src" / mod).is_file(), mod
 
 def test_all_relative_imports_resolve():
     for js in (WEB / "src").rglob("*.js"):
