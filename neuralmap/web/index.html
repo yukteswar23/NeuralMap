@@ -1,1 +1,26 @@
-<!doctype html><title>NeuralMap</title>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NeuralMap</title>
+<link rel="icon" href="data:,">
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three.module.js",
+    "three/addons/": "./vendor/addons/"
+  }
+}
+</script>
+<link rel="stylesheet" href="./src/style.css">
+</head>
+<body>
+<canvas id="atlas" tabindex="0"></canvas>
+<div id="hud"></div>
+<div id="inspector"></div>
+<div id="timeline"></div>
+<div id="status" class="status info"><div class="status-main">CONNECTING…</div></div>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>

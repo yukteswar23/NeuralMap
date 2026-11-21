@@ -1,0 +1,194 @@
+// Pure data shaping for the HUD / timeline / inspector: series extraction from store history views,
+// the activation-histogram-over-time matrix, role badges, top-k sample classification. No DOM.
+
+const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+
+/** Store history [{step, v}] -> chart points [{x, y}]; y is null where missing / non-finite (or <= 0 when
+ *  `positive`, for log axes), so the line breaks there instead of drawing garbage. `pick` maps v -> number. */
+export function toPoints(hist, { positive = false, pick = null } = {}) {
+  const out = new Array(hist?.length ?? 0);
+  for (let i = 0; i < out.length; i++) {
+    const e = hist[i];
+    let v = e?.v;
+    if (pick) v = v == null ? null : pick(v);
+    out[i] = { x: e?.step, y: isNum(v) && (!positive || v > 0) ? v : null };
+  }
+  return out;
+}
+
+/** Value of `hist` at `step` (exact match) or null. Binary search: history views are in step order. */
+export function valueAt(points, step) {
+  let lo = 0, hi = (points?.length ?? 0) - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const s = points[mid].x;
+    if (s === step) return points[mid].y;
+    if (s < step) lo = mid + 1; else hi = mid - 1;
+  }
+  return null;
+}
+
+/** Bin edges for columns centred on each step (half-gap to the neighbours). */
+export function stepEdges(steps) {
+  const n = steps.length;
+  if (!n) return [];
+  if (n === 1) return [steps[0] - 0.5, steps[0] + 0.5];
+  const e = new Array(n + 1);
+  for (let i = 1; i < n; i++) e[i] = (steps[i - 1] + steps[i]) / 2;
+  e[0] = steps[0] - (steps[1] - steps[0]) / 2;
+  e[n] = steps[n - 1] + (steps[n - 1] - steps[n - 2]) / 2;
+  return e;
+}
+
+const sameEdges = (a, b) => a === b || (a.length === b.length && a.every((x, k) => x === b[k]));
+
+/** Redistribute counts on edges `src` onto `dst` bins by overlap fraction (mass preserving). */
+export function rebin(counts, src, dst) {
+  const out = new Array(dst.length - 1).fill(0);
+  for (let i = 0; i < counts.length; i++) {
+    const c = counts[i];
+    if (!isNum(c) || c === 0) continue;
+    const a = src[i], b = src[i + 1];
+    const wdt = b - a;
+    if (!(wdt > 0)) continue;
+    for (let j = 0; j < out.length; j++) {
+      const lo = Math.max(a, dst[j]), hi = Math.min(b, dst[j + 1]);
+      if (hi > lo) out[j] += (c * (hi - lo)) / wdt;
+    }
+  }
+  return out;
+}
+
+/**
+ * Activation histogram over time.
+ * countsHist / edgesHist: store history views of act_hist / hist_edges ([{step, v}], parallel).
+ * Returns {matrix (rows x cols, row 0 = lowest bin, value log10(1 + count), null where no data),
+ *          xEdges (cols+1 steps), yEdges (rows+1 activation values), vmax, cols} or null if empty.
+ * Columns are merged (mean count) when there are more frames than `maxCols`. Frames with differing
+ * bin edges are re-binned onto a common grid spanning all of them.
+ */
+export function histMatrix(countsHist, edgesHist, { maxCols = 400, rows = 32 } = {}) {
+  const n = countsHist?.length ?? 0;
+  if (!n) return null;
+  let ref = null, uniform = true, lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const c = countsHist[i]?.v, e = edgesHist?.[i]?.v;
+    if (!Array.isArray(c) || !Array.isArray(e) || e.length !== c.length + 1 || !e.every(isNum)) continue;
+    if (!ref) ref = e; else if (!sameEdges(ref, e)) uniform = false;
+    if (e[0] < lo) lo = e[0];
+    if (e[e.length - 1] > hi) hi = e[e.length - 1];
+  }
+  if (!ref || !(hi > lo)) return null;
+  const yEdges = uniform ? ref.slice() : Array.from({ length: rows + 1 }, (_, k) => lo + ((hi - lo) * k) / rows);
+  const R = yEdges.length - 1;
+  const steps = countsHist.map((e) => e.step);
+  const fe = stepEdges(steps);
+  const g = Math.max(1, Math.ceil(n / maxCols));
+  const cols = Math.ceil(n / g);
+  const matrix = Array.from({ length: R }, () => new Array(cols).fill(null));
+  const xEdges = new Array(cols + 1);
+  let vmax = 0;
+  const acc = new Float64Array(R);
+  for (let c = 0; c < cols; c++) {
+    const i0 = c * g, i1 = Math.min(n, i0 + g);
+    xEdges[c] = fe[i0];
+    xEdges[c + 1] = fe[i1];
+    acc.fill(0);
+    let m = 0;
+    for (let i = i0; i < i1; i++) {
+      const cnt = countsHist[i]?.v, e = edgesHist?.[i]?.v;
+      if (!Array.isArray(cnt) || !Array.isArray(e) || e.length !== cnt.length + 1) continue;
+      const b = uniform ? cnt : rebin(cnt, e, yEdges);
+      for (let r = 0; r < R; r++) acc[r] += isNum(b[r]) ? b[r] : 0;
+      m++;
+    }
+    if (!m) continue;
+    for (let r = 0; r < R; r++) {
+      const v = Math.log10(1 + acc[r] / m);
+      matrix[r][c] = v;
+      if (v > vmax) vmax = v;
+    }
+  }
+  return { matrix, xEdges, yEdges, vmax, cols };
+}
+
+/** Index of unit id `unit` in the layer's unit_act vector (sampled_units order), or -1. */
+export function unitIndex(node, unit) {
+  if (unit === null || unit === undefined || !node) return -1;
+  const s = node.sampled_units;
+  if (Array.isArray(s) && s.length) return s.indexOf(unit);
+  return Number.isInteger(unit) && unit >= 0 ? unit : -1;
+}
+
+/**
+ * Role badge. analysis.py marks heuristic interpretations with hypothesis=true and measured facts with
+ * hypothesis=false. Hand-written roles (synth) may carry the hypothesis as a string next to measured
+ * evidence. -> {badge: 'MEASURED'|'HYPOTHESIS', note: string|null}
+ */
+export function roleBadge(role) {
+  if (!role) return null;
+  const h = role.hypothesis;
+  if (h === true) return { badge: 'HYPOTHESIS', note: null };
+  if (typeof h === 'string' && h.trim()) return { badge: 'MEASURED', note: h };
+  return { badge: 'MEASURED', note: null };
+}
+
+/** Classify a top-k sample: 'text' (decoded string), 'tokens' (int ids), 'image' ({image: b64}) or 'unknown'. */
+export function sampleKind(sample) {
+  if (typeof sample === 'string') return 'text';
+  if (Array.isArray(sample) && sample.every((v) => Number.isInteger(v))) return 'tokens';
+  if (sample && typeof sample === 'object' && typeof sample.image === 'string') return 'image';
+  return 'unknown';
+}
+
+/** Up to `n` alerts newest-first from frames[0..upto], optionally only for `layer`. Walks backwards. */
+export function recentAlerts(frames, upto, n = 6, layer = undefined) {
+  const out = [];
+  for (let i = Math.min(upto, (frames?.length ?? 0) - 1); i >= 0 && out.length < n; i--) {
+    const al = frames[i].alerts;
+    if (!al?.length) continue;
+    for (let k = al.length - 1; k >= 0 && out.length < n; k--) {
+      if (layer === undefined || al[k].layer === layer) out.push(al[k]);
+    }
+  }
+  return out;
+}
+
+/** True when the layer has no recorded statistics in any frame (unsupported / never hooked). */
+export function hasStats(frames, layer) {
+  for (let i = frames.length - 1; i >= 0; i--) if (frames[i].layers?.[layer]) return true;
+  return false;
+}
+
+/** Loss series [{x: step, y}] from frames (y null where missing / non-finite). */
+export function lossPoints(frames) {
+  return frames.map((f) => ({ x: f.step, y: isNum(f.loss) ? f.loss : null }));
+}
+
+/**
+ * Min/max envelope of points per horizontal pixel bucket for sparklines: returns [{x, lo, hi}] with at
+ * most `width` entries; gaps (no finite y) are skipped.
+ */
+export function envelope(points, width) {
+  const n = points.length;
+  if (!n) return [];
+  const g = Math.max(1, Math.ceil(n / Math.max(1, width)));
+  const out = [];
+  for (let i = 0; i < n; i += g) {
+    let lo = Infinity, hi = -Infinity, x = points[i].x;
+    for (let k = i; k < Math.min(n, i + g); k++) {
+      const y = points[k].y;
+      if (!isNum(y)) continue;
+      if (y < lo) lo = y;
+      if (y > hi) hi = y;
+    }
+    if (hi >= lo) out.push({ x, lo, hi });
+  }
+  return out;
+}
+
+export const fmtShape = (s) => (Array.isArray(s) && s.length ? `[${s.join('×')}]` : '—');
+
+export function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
