@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import gzip
 import getpass
 import hmac
 import json
@@ -18,6 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .protocol import clean
+from .census.schema import ARRAYS, CensusReader
 
 log = logging.getLogger("neuralmap")
 
@@ -129,13 +131,15 @@ class _Handler(BaseHTTPRequestHandler):
         if self._cookie_token is not None:
             self.send_header("Set-Cookie", f"{_COOKIE}={quote(self._cookie_token, safe='')}; HttpOnly; SameSite=Strict; Path=/")
 
-    def _send(self, code: int, body: bytes, ctype: str, api: bool = False):
+    def _send(self, code: int, body: bytes, ctype: str, api: bool = False, headers=()):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self._common_headers()
         self.send_header("Content-Length", str(len(body)))
         if api:
             self.send_header("Cache-Control", "no-store")
+        for key, value in headers:
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -183,6 +187,17 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "forbidden"})
         src = atlas.source
         if path.startswith("/api/"):
+            run_dir = (getattr(src, "run_dir", None) or getattr(atlas, "census_run_dir", None)
+                       or getattr(src, "census_run_dir", None))
+            if path == "/api/census":
+                p = Path(run_dir) / "census" / "index.json" if run_dir is not None else None
+                if p is None or not p.is_file():
+                    return self._json(404, {"error": "no census"})
+                return self._send(200, p.read_bytes(), "application/json", api=True)
+            if path.startswith("/api/census/"):
+                return self._census(run_dir, path)
+            if path.startswith("/api/probe/"):
+                return self._probe(run_dir, path)
             if path == "/api/meta":
                 return self._json(200, {**src.get_meta(), "live": src.live})
             if path == "/api/graph":
@@ -204,6 +219,48 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._stream()
             return self._json(404, {"error": "not found"})
         self._static(path)
+
+    def _census(self, run_dir, path):
+        parts = path.split("/")
+        if run_dir is None or len(parts) != 5 or parts[1:3] != ["api", "census"]:
+            return self._json(404, {"error": "not found"})
+        number, name = parts[3], parts[4]
+        if not number.isascii() or not number.isdigit() or str(int(number)) != number:
+            return self._json(404, {"error": "not found"})
+        k = int(number)
+        reader = CensusReader(Path(run_dir))
+        try:
+            if name == "meta":
+                data = json.dumps(reader.meta(k), allow_nan=False).encode()
+                return self._send(200, data, "application/json", api=True)
+            if name not in ARRAYS:
+                return self._json(404, {"error": "not found"})
+            body = reader.raw_bytes(k, name)
+        except (KeyError, FileNotFoundError, ValueError):
+            return self._json(404, {"error": "not found"})
+        headers = []
+        accept = self.headers.get("Accept-Encoding", "")
+        gzip_ok = any(part.strip().split(";", 1)[0] == "gzip" and
+                      not re.search(r"(?:^|;)\s*q\s*=\s*0(?:\.0*)?\s*(?:;|$)", part.strip(), re.I)
+                      for part in accept.split(","))
+        if gzip_ok:
+            body = gzip.compress(body, mtime=0)
+            headers.append(("Content-Encoding", "gzip"))
+            headers.append(("Vary", "Accept-Encoding"))
+        return self._send(200, body, "application/octet-stream", api=True, headers=headers)
+
+    def _probe(self, run_dir, path):
+        if run_dir is None:
+            return self._json(404, {"error": "not found"})
+        rel = {"/api/probe/meta": ("meta.json", "application/json"),
+               "/api/probe/sheet.png": ("sheet.png", "image/png"),
+               "/api/probe/text": ("text.json", "application/json")}.get(path)
+        if rel is None:
+            return self._json(404, {"error": "not found"})
+        p = Path(run_dir) / "probe" / rel[0]
+        if not p.is_file():
+            return self._json(404, {"error": "not found"})
+        return self._send(200, p.read_bytes(), rel[1], api=True)
 
     def _static(self, path: str):
         rel = "index.html" if path in ("/", "/index.html") else path.lstrip("/")

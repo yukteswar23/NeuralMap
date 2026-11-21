@@ -15,6 +15,7 @@ Custom modules can expose weights as output[1] or as a `last_attn` / `attn_weigh
 from __future__ import annotations
 
 import atexit
+import base64
 import copy
 import functools
 import logging
@@ -32,8 +33,10 @@ import torch
 import torch.nn.functional as F
 
 from .adapters.torch_adapter import TorchAdapter
+from .adapters.torch_census import CensusRunner, ProbeSet
 from .analysis import Analyzer, TopK
-from .protocol import Frame, Graph, encode_u8_16x16, frame_to_dict, to_dict
+from .census.schema import CensusReader, CensusWriter
+from .protocol import Frame, Graph, encode_u8_16x16, frame_to_dict, png_bytes, to_dict
 from .recorder import Recorder, default_run_dir
 from .server import _LOOPBACK, AtlasServer, MemorySource
 
@@ -74,7 +77,8 @@ def _close_at_exit(ref) -> None:
 class Session:
     def __init__(self, model, every: int = 10, name: str | None = None, run_dir=None, serve: bool = True,
                  host: str = "127.0.0.1", port: int = 7070, token: str | None = None,
-                 open_browser: bool = False, max_units: int = 128, topk: int = 8, decode=None):
+                 open_browser: bool = False, max_units: int = 128, topk: int = 8, decode=None,
+                 census_every: int = 25, probe=None, probe_size: int = 256, layout: str = "landmark"):
         self.model = model
         self.every = max(1, int(every))
         self.decode = decode
@@ -87,6 +91,19 @@ class Session:
         self.meta = {"name": name or type(model).__name__, "model": type(model).__name__,
                      "every": self.every, "started": datetime.now().isoformat(timespec="seconds"),
                      "framework": "torch", "host": socket.gethostname()}
+        self.census_every = max(0, int(census_every))
+        self.census_layout = layout
+        self.census_writer = CensusWriter(self.run_dir) if self.census_every else None
+        self.census_reader = CensusReader(self.run_dir) if self.census_every else None
+        self.probe_set = (ProbeSet.from_probe(probe, size=probe_size) if probe is not None else
+                          ProbeSet.training(probe_size)) if self.census_every else None
+        self._probe_saved = False
+        self._prev_census = None
+        self._last_census_step = None
+        self._census_count = 0
+        self._census_started = time.perf_counter()
+        if self.census_every:
+            self.meta["census"] = {"count": 0, "overhead_pct": 0.0}
         self.recorder.write_meta(self.meta)
         self.analyzer: Analyzer | None = None
         self.topk = TopK(topk)
@@ -111,7 +128,11 @@ class Session:
             token = secrets.token_urlsafe(16)
         try:
             self.source = MemorySource(self.meta)
+            if self.census_every:
+                self.source.run_dir = self.run_dir
             self.server = AtlasServer(self.source, host=host, port=port, token=token)
+            if self.census_every:
+                self.server.census_run_dir = self.run_dir
             self.url = self.server.start()
         except Exception:
             log.warning("neuralmap: could not start the atlas server; recording only", exc_info=True)
@@ -156,6 +177,12 @@ class Session:
         try:
             if self.adapter.active:
                 self._sample(loss, inputs)
+            if self.census_every and self.probe_set is not None:
+                if self.probe_set.kind == "training" and inputs is not None:
+                    self.probe_set.add_training_batch(inputs, self.step_count)
+                if self.probe_set.size >= self.probe_set.target_size and self.adapter.graph is not None \
+                        and (self.step_count + 1) % self.census_every == 0:
+                    self._run_census(self.step_count)
         except Exception:
             self._warn_once("sampling step failed")
         finally:
@@ -186,11 +213,66 @@ class Session:
         if isinstance(loss, torch.Tensor):
             loss = loss.detach().item()
         frame = Frame(self.step_count, time.time(), float(loss) if loss is not None else None, stats)
+        frame.live_image = self._live_image(inputs, stats)
         try:
             self._offer_topk(per_sample, inputs)
         except Exception:
             self._warn_once("top-k failed")
         return frame
+
+    def _live_image(self, inputs, stats):
+        heat = self.adapter.take_live_heat()
+        if not isinstance(inputs, torch.Tensor) or not inputs.is_floating_point() or inputs.ndim != 4:
+            return None
+        try:
+            image = inputs[0].detach().float().cpu()
+            _, h, w = image.shape
+            scale = 64 / max(h, w)
+            size = (max(1, round(h * scale)), max(1, round(w * scale)))
+            image = F.interpolate(image[None], size=size, mode="bilinear", align_corners=False)[0]
+            lo, hi = image.min().item(), image.max().item()
+            image = torch.zeros_like(image) if hi <= lo else (image - lo) / (hi - lo)
+            pixels = image.clamp(0, 1).mul(255).byte().numpy().transpose(1, 2, 0)
+            if pixels.shape[2] == 1:
+                pixels = pixels[:, :, 0]
+            else:
+                pixels = pixels[:, :, :3]
+            return {"png_b64": base64.b64encode(png_bytes(pixels)).decode("ascii"), "heat": heat}
+        except Exception:
+            self._warn_once("live image sampling failed")
+            return None
+
+    def _save_probe(self):
+        if self.probe_set is not None and self.probe_set.size and not self._probe_saved:
+            self.probe_set.save(self.run_dir, decode=self.decode)
+            if self.source is not None:
+                self.source.run_dir = self.run_dir
+            if self.server is not None:
+                self.server.census_run_dir = self.run_dir
+            self._probe_saved = True
+
+    def _run_census(self, step):
+        if self.probe_set is None or self.probe_set.size <= 0 or self.adapter.graph is None:
+            return
+        self._save_probe()
+        runner = CensusRunner(self.model, lambda: self.adapter.graph, self.probe_set,
+                              layout=self.census_layout, decode=self.decode)
+        meta, arrays, state = runner.run(step, self._prev_census)
+        elapsed = float(meta.timings.get("census_s", 0.0))
+        interval = max(1e-9, time.perf_counter() - self._census_started)
+        meta.timings["overhead_pct"] = round(100.0 * elapsed / interval, 4)
+        meta.provenance["probe"] = {"kind": self.probe_set.kind, "hash": self.probe_set.hash,
+                                    "size": self.probe_set.size}
+        k = self.census_writer.write(meta, arrays)
+        self._prev_census = state
+        self._last_census_step = int(step)
+        self._census_count += 1
+        self._census_started = time.perf_counter()
+        self.meta["census"] = {"count": self._census_count, "overhead_pct": meta.timings["overhead_pct"]}
+        self.recorder.write_meta(self.meta)
+        if self.server is not None:
+            self.server.census_run_dir = self.run_dir
+            self.server.publish("census", {"k": k, "step": int(step)})
 
     def _offer_topk(self, per_sample, inputs) -> None:
         g = self.adapter.graph
@@ -260,6 +342,14 @@ class Session:
         """Flush and stop. Idempotent; never raises (each teardown step is guarded)."""
         if self._closed:
             return
+        if self.census_every and self.probe_set is not None and self.probe_set.size:
+            try:
+                self._save_probe()
+                final_step = max(0, self.step_count - 1)
+                if self._last_census_step != final_step and self.adapter.graph is not None:
+                    self._run_census(final_step)
+            except Exception:
+                self._warn_once("final census failed")
         self._closed = True
         steps = [("unregistering exit hook", lambda: atexit.unregister(self._atexit)),
                  ("final top-k/roles", self._queue_snapshot),

@@ -144,3 +144,60 @@ def test_token_server_accepts_any_host_with_token():
         url = f"http://127.0.0.1:{s.port}/api/meta?token=tok"
         assert status(url, {"Host": "myworkstation.lan:7070"})[0] == 200
     finally: s.stop()
+
+
+def test_census_endpoints_serve_exact_bytes(tmp_path):
+    import gzip
+    from neuralmap.census import ARRAYS, CensusReader
+    d = synth_run(tmp_path / "s", steps=100, every=10, neurons=600)
+    reader = CensusReader(d)
+    s = AtlasServer(RunReader(d), port=0); s.start()
+    try:
+        base = f"http://127.0.0.1:{s.port}"
+        code, _, body = status(base + "/api/census")
+        index = json.loads(body)
+        assert code == 200 and index["censuses"] == reader.index() and "provenance" in index
+        k = index["censuses"][-1]["k"]
+        code, _, body = status(f"{base}/api/census/{k}/meta")
+        assert code == 200 and json.loads(body) == reader.meta(k)
+        for name in ARRAYS:
+            code, h, body = status(f"{base}/api/census/{k}/{name}")
+            assert code == 200 and h["Content-Type"] == "application/octet-stream"
+            assert body == reader.raw_bytes(k, name), name
+        code, h, body = status(f"{base}/api/census/{k}/pos", {"Accept-Encoding": "gzip, deflate"})
+        assert h["Content-Encoding"] == "gzip" and gzip.decompress(body) == reader.raw_bytes(k, "pos")
+        code, h, body = status(f"{base}/api/census/{k}/pos", {"Accept-Encoding": "gzip;q=0"})
+        assert h["Content-Encoding"] is None and body == reader.raw_bytes(k, "pos")
+        for bad in ("/api/census/999/pos", "/api/census/abc/pos", f"/api/census/{k}/nope",
+                    f"/api/census/{k}/..%2fmeta", f"/api/census/{k}/pos/x", "/api/census/-1/pos",
+                    f"/api/census/{k}/..%2f..%2fmeta.json", "/api/census/1e0/pos", f"/api/census/{k}/",
+                    "/api/census/%2e%2e/index.json", f"/api/census/0{k}/pos",
+                    "/api/probe/meta", "/api/probe/sheet.png", "/api/probe/../meta.json"):
+            assert status(base + bad)[0] == 404, bad
+    finally:
+        s.stop()
+
+
+def test_census_endpoints_token_gated_and_absent(tmp_path):
+    d = synth_run(tmp_path / "s", steps=50, every=10, neurons=300)
+    s = AtlasServer(RunReader(d), port=0, token="tok"); s.start()
+    try:
+        base = f"http://127.0.0.1:{s.port}"
+        assert status(base + "/api/census")[0] == 403
+        assert status(base + "/api/census/0/pos")[0] == 403
+        assert status(base + "/api/probe/meta")[0] == 403
+        assert status(base + "/api/census?token=tok")[0] == 200
+    finally:
+        s.stop()
+    d2 = synth_run(tmp_path / "plain", steps=50, every=10)
+    s = AtlasServer(RunReader(d2), port=0); s.start()
+    try:
+        assert status(f"http://127.0.0.1:{s.port}/api/census")[0] == 404
+        assert status(f"http://127.0.0.1:{s.port}/api/census/0/pos")[0] == 404
+    finally:
+        s.stop()
+    s = AtlasServer(MemorySource(), port=0); s.start()     # live source without a run dir
+    try:
+        assert status(f"http://127.0.0.1:{s.port}/api/census")[0] == 404
+    finally:
+        s.stop()

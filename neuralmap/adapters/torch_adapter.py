@@ -10,7 +10,7 @@ import torch.nn as nn
 
 from neuralmap.adapters.torch_stats import (PendingStats, activation_stats, attention_tensors, hist_clipped,
                                            feature_maps_tensor, select_units, to_host)
-from neuralmap.protocol import Edge, Graph, LayerNode, LayerStats
+from neuralmap.protocol import Edge, Graph, LayerNode, LayerStats, encode_u8_16x16
 
 _ACTIVATIONS = {"ReLU", "GELU", "Tanh", "Sigmoid", "SiLU", "LeakyReLU", "ELU",
                 "Softmax", "Mish", "Softplus", "Hardswish"}
@@ -351,6 +351,8 @@ class TorchAdapter:
         self._edges: dict[str, list[float]] = {}  # histogram edges, fixed after first frame
         self._pending: dict[str, PendingStats] = {}
         self._per_sample: dict[str, torch.Tensor] = {}
+        self._live_heat: dict[str, torch.Tensor] = {}
+        self._last_live_heat: dict[str, str] = {}
         self._grad_sq: dict[str, torch.Tensor] = {}  # hook sums; a key = backward ran while active
         self._failed: set[str] = set()
         self._snap: dict[str, _Snapshot] = {}
@@ -411,6 +413,8 @@ class TorchAdapter:
                 self._edges[name] = edges
                 if kind == "conv" and act.ndim == 4:
                     pend.feature_maps = feature_maps_tensor(act, sampled)
+                    heat = act.detach().float().abs().mean(dim=1, keepdim=True)
+                    self._live_heat[name] = torch.nn.functional.adaptive_avg_pool2d(heat, (16, 16))[0, 0]
                 elif kind == "attention":
                     w = _attn_weights(module, output)
                     if w is not None:
@@ -510,6 +514,9 @@ class TorchAdapter:
         ``defer_updates=True`` update_ratio is left for ``take_update_job()()`` to fill later."""
         pending, per_sample = self._pending, self._per_sample
         self._pending, self._per_sample = {}, {}
+        live_heat, self._live_heat = self._live_heat, {}
+        self._last_live_heat = {name: encode_u8_16x16(value.detach().cpu().numpy())
+                                for name, value in live_heat.items()}
         with self._lock:
             grad_sq, self._grad_sq = self._grad_sq, {}
         self._collects += 1
@@ -581,6 +588,10 @@ class TorchAdapter:
             job()
         return stats, per
 
+    def take_live_heat(self) -> dict[str, str]:
+        heat, self._last_live_heat = self._last_live_heat, {}
+        return heat
+
     def take_update_job(self) -> UpdateJob | None:
         """The deferred update_ratio job of the last collect(defer_updates=True)."""
         job, self._job = self._job, None
@@ -595,5 +606,7 @@ class TorchAdapter:
         self._snap_used = 0
         self._pending.clear()
         self._per_sample.clear()
+        self._live_heat.clear()
+        self._last_live_heat.clear()
         with self._lock:
             self._grad_sq.clear()

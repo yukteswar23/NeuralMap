@@ -4,6 +4,8 @@ from __future__ import annotations
 import base64
 import dataclasses
 import math
+import struct
+import zlib
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -76,6 +78,9 @@ class Frame:
     loss: float | None
     layers: dict[str, LayerStats]
     alerts: list[Alert] = field(default_factory=list)
+    # image inputs on sampled frames: {"png_b64": sample 0, longest side 64 px,
+    #                                  "heat": {conv layer id: base64 16x16 u8 of mean |a| over channels}}
+    live_image: dict | None = None
 
 
 def clean(x):
@@ -101,7 +106,7 @@ def frame_to_dict(frame: Frame) -> dict:
     """Same result as to_dict(frame), several times faster (no recursive dataclass deep copy)."""
     return clean({"step": frame.step, "t": frame.t, "loss": frame.loss,
                   "layers": {k: vars(s) for k, s in frame.layers.items()},
-                  "alerts": [vars(a) for a in frame.alerts]})
+                  "alerts": [vars(a) for a in frame.alerts], "live_image": frame.live_image})
 
 
 def _build(cls, d: dict, **overrides):
@@ -134,3 +139,25 @@ def encode_u8_16x16(arr) -> str:
 
 def decode_u8_16x16(s: str) -> np.ndarray:
     return np.frombuffer(base64.b64decode(s), dtype=np.uint8).reshape(16, 16).copy()
+
+
+_PNG_SIGNATURE = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+
+def png_bytes(img) -> bytes:
+    """Minimal PNG encoder (numpy + zlib): uint8 (H, W) grayscale or (H, W, 3) RGB."""
+    a = np.ascontiguousarray(img, dtype=np.uint8)
+    if a.ndim == 2:
+        color = 0
+    elif a.ndim == 3 and a.shape[2] == 3:
+        color = 2
+    else:
+        raise ValueError(f"expected (H, W) or (H, W, 3) uint8, got {a.shape}")
+    h, w = a.shape[:2]
+    raw = np.concatenate([np.zeros((h, 1), np.uint8), a.reshape(h, -1)], axis=1).tobytes()
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    return (_PNG_SIGNATURE + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, color, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
