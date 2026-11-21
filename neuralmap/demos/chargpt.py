@@ -7,7 +7,6 @@ integration is `watch(...)`, `nm.step(...)` and `nm.close()` in `run`.
 from __future__ import annotations
 
 import math
-import time
 from pathlib import Path
 
 import torch
@@ -15,6 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import neuralmap
+from neuralmap.demos import train
 
 # Charles Darwin, "On the Origin of Species" (1859), Introduction (public domain).
 TEXT = """\
@@ -90,8 +90,8 @@ def run(steps=1500, every=10, device=None, serve=True, port=7070, open_browser=F
 
     nm = neuralmap.watch(model, every=every, name="chargpt", serve=serve, port=port,
                          open_browser=open_browser, decode=lambda t: "".join(itos[i] for i in t.tolist()))
-    t0 = time.time()
-    for step in range(steps):
+
+    def step_fn(step):
         ix = torch.randint(len(data) - block - 1, (batch,), device=device)
         idx = torch.stack([data[i:i + block] for i in ix])
         target = torch.stack([data[i + 1:i + block + 1] for i in ix])
@@ -100,18 +100,6 @@ def run(steps=1500, every=10, device=None, serve=True, port=7070, open_browser=F
         loss.backward()
         opt.step()
         nm.step(loss=loss, inputs=idx)
-        if step % 100 == 0:
-            print(f"step {step:5d}  loss {loss.item():.3f}  ({time.time() - t0:.0f}s)", flush=True)
-    run_dir = nm.run_dir
-    if keep_serving and nm.server is not None:
-        nm.close(keep_serving=True)
-        print("Training done; atlas still serving. Ctrl+C to stop.", flush=True)
-        try:
-            while True:
-                time.sleep(1)
-        except KeyboardInterrupt:
-            nm.server.stop()
-    else:
-        nm.close()
-    print(f"Run saved to {run_dir}", flush=True)
-    return run_dir
+        return loss
+
+    return train(nm, steps, step_fn, keep_serving)

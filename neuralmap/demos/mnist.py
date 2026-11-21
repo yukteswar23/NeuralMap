@@ -7,7 +7,6 @@ every optimiser step and `nm.close()` at the end.
 from __future__ import annotations
 
 import os
-import time
 from pathlib import Path
 
 import torch
@@ -15,6 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import neuralmap
+from neuralmap.demos import train
 
 
 def _shape(k: int) -> torch.Tensor:
@@ -62,15 +62,16 @@ class CNN(nn.Module):
         super().__init__()
         self.conv1 = nn.Conv2d(1, 16, 3, padding=1)
         self.conv2 = nn.Conv2d(16, 32, 3, padding=1)
-        self.pool1 = nn.MaxPool2d(2)  # one module per use: NeuralMap hooks are per module
-        self.pool2 = nn.MaxPool2d(2)
+        # one module per use: NeuralMap hooks are per module, and functional ops are invisible
+        self.act1, self.act2, self.act3 = nn.ReLU(), nn.ReLU(), nn.ReLU()
+        self.pool1, self.pool2 = nn.MaxPool2d(2), nn.MaxPool2d(2)
         self.fc1 = nn.Linear(32 * 7 * 7, 128)
         self.fc2 = nn.Linear(128, 10)
 
     def forward(self, x):
-        x = self.pool1(F.relu(self.conv1(x)))
-        x = self.pool2(F.relu(self.conv2(x)))
-        return self.fc2(F.relu(self.fc1(x.flatten(1))))
+        x = self.pool1(self.act1(self.conv1(x)))
+        x = self.pool2(self.act2(self.conv2(x)))
+        return self.fc2(self.act3(self.fc1(x.flatten(1))))
 
 
 def run(steps=600, every=10, device=None, serve=True, port=7070, open_browser=False, keep_serving=False) -> Path:
@@ -82,8 +83,8 @@ def run(steps=600, every=10, device=None, serve=True, port=7070, open_browser=Fa
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
 
     nm = neuralmap.watch(model, every=every, name="mnist", serve=serve, port=port, open_browser=open_browser)
-    t0 = time.time()
-    for step in range(steps):
+
+    def step_fn(step):
         ix = torch.randint(len(x), (64,), device=device)
         xb, yb = x[ix], y[ix]
         loss = F.cross_entropy(model(xb), yb)
@@ -91,18 +92,6 @@ def run(steps=600, every=10, device=None, serve=True, port=7070, open_browser=Fa
         loss.backward()
         opt.step()
         nm.step(loss=loss, inputs=xb)
-        if step % 100 == 0:
-            print(f"step {step:5d}  loss {loss.item():.3f}  ({time.time() - t0:.0f}s)", flush=True)
-    run_dir = nm.run_dir
-    if keep_serving and nm.server is not None:
-        nm.close(keep_serving=True)
-        print("Training done; atlas still serving. Ctrl+C to stop.", flush=True)
-        try:
-            while True:
-                time.sleep(1)
-        except KeyboardInterrupt:
-            nm.server.stop()
-    else:
-        nm.close()
-    print(f"Run saved to {run_dir}", flush=True)
-    return run_dir
+        return loss
+
+    return train(nm, steps, step_fn, keep_serving)

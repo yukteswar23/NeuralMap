@@ -14,19 +14,46 @@ from .server import _LOOPBACK, AtlasServer
 DEFAULT_ROOT = Path(".neuralmap/runs")
 
 
+def _is_run(p: Path) -> bool:
+    return p.is_dir() and any((p / f).is_file() for f in ("meta.json", "graph.json", "frames.ndjson"))
+
+
 def _list_runs(root: Path) -> list[Path]:
     """Run directories under root, newest first (names start with a timestamp)."""
     if not root.is_dir():
         return []
-    return sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True)
+    return sorted((p for p in root.iterdir() if _is_run(p)), key=lambda p: p.name, reverse=True)
+
+
+def _check_run(run_dir: Path) -> bool:
+    if _is_run(run_dir):
+        return True
+    what = "does not exist" if not run_dir.exists() else "is not a NeuralMap run (no meta.json/graph.json/frames.ndjson)"
+    print(f"{run_dir} {what}.", file=sys.stderr)
+    return False
+
+
+def _count_frames(run_dir: Path) -> int:
+    """Number of recorded steps, counted from newlines without parsing the frames."""
+    try:
+        with open(run_dir / "frames.ndjson", "rb") as fh:
+            return sum(chunk.count(b"\n") for chunk in iter(lambda: fh.read(1 << 20), b""))
+    except FileNotFoundError:
+        return 0
 
 
 def _cmd_serve(a) -> int:
-    runs = [] if a.run_dir else _list_runs(DEFAULT_ROOT)
-    run_dir = Path(a.run_dir) if a.run_dir else (runs[0] if runs else None)
-    if run_dir is None or not run_dir.is_dir():
-        print(f"No run found ({run_dir or DEFAULT_ROOT}). Try `neuralmap demo chargpt`.", file=sys.stderr)
-        return 1
+    if a.run_dir:
+        run_dir = Path(a.run_dir)
+        if not _check_run(run_dir):
+            return 1
+    else:
+        runs = _list_runs(Path(a.root))
+        if not runs:
+            print(f"No runs under {a.root}. Record one with `neuralmap demo chargpt` "
+                  f"or `neuralmap.watch(model)`.", file=sys.stderr)
+            return 1
+        run_dir = runs[0]
     token = a.token
     if token is None and a.host not in _LOOPBACK:
         token = secrets.token_urlsafe(16)
@@ -48,6 +75,8 @@ def _cmd_serve(a) -> int:
 
 def _cmd_report(a) -> int:
     from .report import generate_report
+    if not _check_run(Path(a.run_dir)):
+        return 1
     for p in generate_report(Path(a.run_dir), Path(a.out) if a.out else None):
         print(p)
     return 0
@@ -55,9 +84,12 @@ def _cmd_report(a) -> int:
 
 def _cmd_demo(a) -> int:
     try:
-        import torch  # noqa: F401
+        import torch
     except ImportError:
         print("Demos need PyTorch: pip install neuralmap[torch]", file=sys.stderr)
+        return 1
+    if a.device == "cuda" and not torch.cuda.is_available():
+        print("--device cuda requested but CUDA is not available; use --device cpu.", file=sys.stderr)
         return 1
     if a.name == "chargpt":
         from .demos import chargpt as demo
@@ -72,13 +104,21 @@ def _cmd_demo(a) -> int:
 def _cmd_synth(a) -> int:
     from .synth import synth_run
     kwargs = {} if a.steps is None else {"steps": a.steps}
-    print(synth_run(Path(a.out_dir), **kwargs))
+    print(synth_run(Path(a.out_dir), every=a.every, **kwargs))
     return 0
 
 
 def _cmd_runs(a) -> int:
-    for p in _list_runs(Path(a.root)):
-        print(f"{p.name}  {len(RunReader(p).get_frames())} steps")
+    root = Path(a.root)
+    if root.is_dir():
+        for p in sorted(root.iterdir()):
+            if p.is_dir() and not _is_run(p):
+                print(f"skipping {p.name}: not a NeuralMap run", file=sys.stderr)
+    runs = _list_runs(root)
+    if not runs:
+        print(f"no runs found under {root}")
+    for p in runs:
+        print(f"{p.name}  {_count_frames(p)} steps")
     return 0
 
 
@@ -91,6 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=7070)
     p.add_argument("--token")
+    p.add_argument("--root", default=str(DEFAULT_ROOT), help="where to look for the newest run")
     p.add_argument("--open", action="store_true")
     p.set_defaults(fn=_cmd_serve)
 
@@ -113,6 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("synth", help="write a synthetic run (no torch needed)")
     p.add_argument("out_dir")
     p.add_argument("--steps", type=int)
+    p.add_argument("--every", type=int, default=10)
     p.set_defaults(fn=_cmd_synth)
 
     p = sub.add_parser("runs", help="list recorded runs, newest first")
