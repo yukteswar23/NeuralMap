@@ -94,8 +94,10 @@ def _cmd_demo(a) -> int:
         return 1
     if a.name == "chargpt":
         from .demos import chargpt as demo
-    else:
+    elif a.name == "mnist":
         from .demos import mnist as demo
+    else:
+        from .demos import cifar as demo
     kwargs = {} if a.steps is None else {"steps": a.steps}
     demo.run(every=a.every, device=a.device, serve=not a.no_serve, port=a.port,
              open_browser=a.open, keep_serving=a.keep_serving, **kwargs)
@@ -202,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=_cmd_report)
 
     p = sub.add_parser("demo", help="train a demo model with the atlas attached")
-    p.add_argument("name", choices=["chargpt", "mnist"])
+    p.add_argument("name", choices=["chargpt", "mnist", "cifar"])
     p.add_argument("--steps", type=int)
     p.add_argument("--every", type=int, default=10)
     p.add_argument("--port", type=int, default=7070)

@@ -522,13 +522,20 @@ class CensusRunner:
             row_grad = None
             weight = getattr(mod, "weight", None)
             if weight is not None and weight.grad is not None:
-                grad = weight.grad.detach().float().reshape(weight.shape[0], -1)
-                row_grad = torch.linalg.vector_norm(grad, dim=1).cpu().numpy()
+                grad = weight.grad.detach().float()
+                if isinstance(mod, nn.Embedding):
+                    # Embedding activations expose embedding dimensions as units, while
+                    # weight rows are vocabulary entries. Aggregate over vocabulary.
+                    row_grad = torch.linalg.vector_norm(grad, dim=0).cpu().numpy()
+                else:
+                    grad = grad.reshape(weight.shape[0], -1)
+                    row_grad = torch.linalg.vector_norm(grad, dim=1).cpu().numpy()
                 stale = bool(torch.count_nonzero(weight.grad).item() == 0)
                 if stale:
                     flags[offset:offset+count, 0] |= FLAG_GRAD_STALE
             if row_grad is not None:
-                metrics[offset:offset+count, 1] = row_grad[:count]
+                ngrad = min(count, len(row_grad))
+                metrics[offset:offset+ngrad, 1] = row_grad[:ngrad]
             sat = type(mod).__name__
             if sat == "Tanh":
                 values = tensor.detach().float()

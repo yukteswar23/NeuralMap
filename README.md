@@ -36,15 +36,48 @@ Useful options: `watch(model, every=10, name="exp1", serve=False, host="127.0.0.
 ```bash
 neuralmap demo chargpt              # tiny GPT on Darwin; watch attention heads specialise
 neuralmap demo mnist                # small CNN; conv feature maps and channel pillars
+neuralmap demo cifar                # RGB CNN; receptive fields and colour-pattern features
 neuralmap synth runs/synthetic      # a synthetic run with a dead and a vanishing-gradient layer, no torch needed
 neuralmap serve runs/synthetic
 ```
 
 ![MNIST CNN: conv feature maps and channel pillars](docs/images/atlas-mnist.png)
 
-The mnist demo downloads MNIST into `./data` via torchvision when it can; set `NEURALMAP_SYNTHETIC_MNIST=1` (or run offline) to use built-in synthetic digits instead.
+The image demos download MNIST/CIFAR-10 into `./data` via torchvision when they can. Set `NEURALMAP_SYNTHETIC_MNIST=1` or `NEURALMAP_SYNTHETIC_CIFAR=1` (or run offline) to use deterministic built-in images instead.
 
 Demo flags: `--steps`, `--every`, `--device cpu|cuda`, `--no-serve`, `--keep-serving`, `--open`. Ctrl+C during a demo stops training and still saves the run.
+
+## v2 neuron atlas
+
+The **Neuron atlas** tab adds a probe-conditioned census of individual channels and hidden units alongside the architecture view. It provides a stable 3D projection across checkpoints, layer and cluster filters, measured/interpolated state, top probe examples, approximate wiring, co-firing neighbours, representation-drift trails, image support boxes, annotations, and JSON/PNG export. Search for a unit as `layer:index`, click to pin it, or select its architecture layer to isolate the matching points.
+
+| light | dark |
+|---|---|
+| ![Neuron atlas in the light theme](docs/images/atlas-v2-light.png) | ![Neuron atlas in the dark theme](docs/images/atlas-v2-dark.png) |
+
+`watch` collects up to `probe_size=256` training inputs and runs a census every `census_every=25` steps. Supply `probe=` for a fixed representative batch, use `layout="landmark"` (default) or `"rsvd"`, and set `census_every=0` to disable it. Census values describe behaviour on that probe; wiring scores are magnitude heuristics, not causal evidence. Each run stores versioned, typed arrays under `census/`, plus probe images or decoded text under `probe/`.
+
+```python
+nm = neuralmap.watch(
+    model,
+    every=10,
+    census_every=25,
+    probe=validation_images,       # optional; otherwise collected from nm.step inputs
+    probe_size=256,
+    layout="landmark",
+)
+```
+
+Read census evidence without the browser:
+
+```bash
+neuralmap query run_summary --run .neuralmap/runs/RUN_NAME
+neuralmap query find_neurons --run .neuralmap/runs/RUN_NAME --arg criterion=silent
+neuralmap query neuron --run .neuralmap/runs/RUN_NAME --arg neuron_id=conv1:3
+neuralmap report .neuralmap/runs/RUN_NAME
+```
+
+The census HTTP API is available from the same token/Host-gated server: `GET /api/census`, `/api/census/<k>/meta`, `/api/census/<k>/<array>`, `/api/probe/meta`, `/api/probe/sheet.png`, and `/api/probe/text`. See [v2 validation and timing notes](docs/v2-validation.md) for the tested demo matrix and how overhead is measured.
 
 ## Remote machines and Claude Code (no IDE, no display)
 
@@ -126,6 +159,8 @@ neuralmap ask "Which layers show signs of saturation?" --run .neuralmap/runs/RUN
 
 Ask uses the same read-only evidence tools as `neuralmap query` and returns the tool calls with their results. Its answer is instructed to cite run evidence, label census values as probe-conditioned, and describe edge scores as magnitude heuristics rather than causal evidence. The Claude Code plugin is in `claude-plugin/`.
 
+Load the bundled Claude Code plugin from a clone with `claude --plugin-dir ./claude-plugin`. Its `/neuralmap` skill instruments a training script, queries the recorded evidence, and produces a diagnosis that keeps measurements separate from hypotheses. The command-line queries and browser atlas do not require Anthropic credentials.
+
 When the atlas server is started with an access token, `POST /api/ask` accepts `{ "question": "..." }` and `GET /api/annotations` reads saved notes. `POST /api/annotations` appends a user note. Annotation records live in `annotations.ndjson`; revisions append a new record that supersedes the earlier note.
 
 For a live session with a probe, `GET /api/ablate?neuron=layer:index` reports downstream activation changes when the training loop next calls `nm.step()`. With an image probe, `GET /api/erf?neuron=layer:index` returns normalized effective-receptive-field maps for the top probe samples. Pass `loss_fn=` and `probe_targets=` to `watch` to include the probe-loss change in ablation results.
@@ -160,8 +195,7 @@ node --test tests/web/*.test.mjs    # POSIX shell glob; in PowerShell list the f
 
 ## Roadmap
 
-- **v2:** Keras and JAX adapters; zero-code `neuralmap run train.py`; a Claude Code skill that reads `atlas.md` and diagnoses runs; CKA representation drift between checkpoints.
-- **v3:** a VS Code panel.
+- Keras and JAX adapters; zero-code `neuralmap run train.py`; a VS Code panel.
 
 ## Acknowledgements
 

@@ -1,4 +1,4 @@
-"""CPU-friendly demos: `neuralmap demo chargpt` and `neuralmap demo mnist`."""
+"""CPU-friendly demos: `neuralmap demo chargpt`, `mnist`, and `cifar`."""
 from __future__ import annotations
 
 import time

@@ -244,6 +244,26 @@ def test_coverage_reasons():
     assert meta.provenance["coverage"][1]["id"] == "pos"
 
 
+def test_embedding_gradient_metric_uses_embedding_dimensions():
+    class Net(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = nn.Embedding(3, 5)  # vocabulary is deliberately smaller than width
+            self.head = nn.Linear(5, 2)
+
+        def forward(self, idx):
+            return self.head(self.emb(idx))
+
+    model = Net()
+    inputs = torch.tensor([[0, 1], [1, 2], [2, 0], [0, 2]])
+    model(inputs).sum().backward()
+    meta, arrays, _ = census(model, inputs)
+    rows, entry = layer_rows(meta, "emb")
+    assert entry["n"] == 5
+    assert arrays["metrics"][rows, 1].shape == (5,)
+    assert np.isfinite(arrays["metrics"][rows, 1]).all()
+
+
 def test_reused_module_and_tied_params_noted():
     class Net(nn.Module):
         def __init__(self):

@@ -29,6 +29,17 @@ def test_mnist_demo_short(tmp_path, monkeypatch):
     assert not [n["id"] for n in nodes if (n.get("meta") or {}).get("unsupported")]
 
 
+def test_cifar_demo_short(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NEURALMAP_SYNTHETIC_CIFAR", "1")
+    assert main(["demo", "cifar", "--steps", "20", "--every", "10", "--no-serve", "--device", "cpu"]) == 0
+    rd = RunReader(sorted((tmp_path / ".neuralmap" / "runs").iterdir())[-1])
+    nodes = rd.get_graph()["nodes"]
+    assert {"conv", "pool", "linear", "activation"} <= {n["kind"] for n in nodes}
+    assert len(rd.get_frames()) == 2
+    assert not [n["id"] for n in nodes if (n.get("meta") or {}).get("unsupported")]
+
+
 def test_cli_report_and_synth(tmp_path):
     assert main(["synth", str(tmp_path / "s"), "--steps", "100"]) == 0
     assert main(["report", str(tmp_path / "s")]) == 0
