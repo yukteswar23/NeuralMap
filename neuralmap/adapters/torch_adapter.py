@@ -8,7 +8,7 @@ import threading
 import torch
 import torch.nn as nn
 
-from neuralmap.adapters.torch_stats import (PendingStats, activation_stats, attention_tensors,
+from neuralmap.adapters.torch_stats import (PendingStats, activation_stats, attention_tensors, hist_clipped,
                                            feature_maps_tensor, select_units, to_host)
 from neuralmap.protocol import Edge, Graph, LayerNode, LayerStats
 
@@ -562,6 +562,8 @@ class TorchAdapter:
                     snap = self._start_snapshot(name, self._params[name], events)
                     if snap is not None:
                         jobs.append((st, snap, now, backward))
+                if hist_clipped(st.act_hist, st.hist_edges):
+                    self._edges.pop(name, None)  # re-range from the next sampled batch
                 stats[name] = st
                 if "ps" in e:
                     per[name] = host[e["ps"]]

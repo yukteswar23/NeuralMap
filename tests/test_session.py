@@ -338,3 +338,17 @@ def test_failed_sampling_step_keeps_update_ratio(tmp_path):
     assert 1 not in frames
     assert frames[2]["layers"]["fc"]["update_ratio"] is not None
     assert frames[3]["layers"]["fc"]["update_ratio"] is not None
+
+def test_histogram_rerange_when_activations_grow(tmp_path):
+    m = nn.Linear(4, 4); s = neuralmap.watch(m, every=1, run_dir=tmp_path / "hr", serve=False)
+    for scale in (1.0, 1.0, 50.0, 50.0, 50.0):
+        with torch.no_grad():
+            m(torch.randn(64, 4) * scale)
+        s.step()
+    s.close()
+    fr = RunReader(tmp_path / "hr").get_frames()
+    edges = [next(iter(f["layers"].values()))["hist_edges"] for f in fr]
+    assert edges[0] == edges[1] == edges[2]           # fixed while values fit; step 2 clips
+    assert edges[3][-1] > 10 * edges[2][-1]           # re-ranged on the next sampled step
+    last = next(iter(fr[-1]["layers"].values()))
+    assert last["act_hist"][-1] <= 0.01 * sum(last["act_hist"])

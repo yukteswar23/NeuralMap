@@ -77,6 +77,17 @@ def init_hist_edges(values: Tensor, bins: int = 32) -> list[float]:
         return [float(x) for x in np.linspace(lo, r, bins + 1)]
 
 
+def hist_clipped(counts: list[int], edges: list[float], tol: float = 0.01) -> bool:
+    """True when more than `tol` of the values were clamped into an end bin, i.e. the
+    activations have outgrown the layer's fixed histogram range. A lower edge of exactly 0
+    (non-negative layers such as ReLU) is a real bound, so its bin is not counted."""
+    total = sum(counts)
+    if not total:
+        return False
+    end = counts[-1] + (counts[0] if edges[0] < 0 else 0)
+    return end > tol * total
+
+
 def _hist_tensor(values: Tensor, edges: list[float]) -> Tensor:
     lo, hi = float(edges[0]), float(edges[-1])
     v = values.detach().float().reshape(-1).clamp(lo, hi)

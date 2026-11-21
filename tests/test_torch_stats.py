@@ -109,3 +109,13 @@ def test_pending_stats_materialise_from_one_transfer():
     assert sum(st.act_hist) == 4 * 3 * 64 and len(st.unit_act) == 3
     assert st.feature_maps == feature_maps(a, [0, 1, 2])
     assert st.attn == attention_summary(w)
+
+
+def test_hist_clipped_rule():
+    from neuralmap.adapters.torch_stats import hist_clipped
+    sym, pos = [-3.0, -1.0, 1.0, 3.0], [0.0, 1.0, 2.0, 3.0]
+    assert not hist_clipped([0, 0, 0], sym)
+    assert not hist_clipped([1, 198, 1], sym)       # 1% in the end bins is fine
+    assert hist_clipped([5, 95, 0], sym) and hist_clipped([0, 95, 5], sym)
+    assert not hist_clipped([90, 10, 0], pos)       # zeros piled at a 0 lower bound are real
+    assert hist_clipped([50, 0, 50], pos)
