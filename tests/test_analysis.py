@@ -174,3 +174,12 @@ def test_specialised_head_outranks_mixed_majority():
     attn["prev"] = [0.1] * 4; attn["entropy"] = [0.6] * 4
     an.update(frame(1, att=st(attn=attn)))
     assert an.roles()["att"]["role"] == "attention: mixed head"
+
+
+def test_no_loss_spike_on_noise_near_zero_loss():
+    an = Analyzer(G)
+    an.update(frame(0, loss=2.3))
+    for i in range(1, 25):  # the 2.3 leaves the 20-loss window
+        an.update(frame(i, loss=4e-6 + 1e-8 * (i % 2)))
+    assert not any(a.kind == "loss_spike" for a in an.update(frame(25, loss=9e-6)))
+    assert any(a.kind == "loss_spike" for a in an.update(frame(26, loss=0.5)))

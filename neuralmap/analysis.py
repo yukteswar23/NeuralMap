@@ -30,6 +30,7 @@ class Analyzer:
         self._sat_run: dict[str, int] = {}
         self._active: set[tuple[str | None, str]] = set()
         self._losses: deque = deque(maxlen=spike_window)
+        self._loss_scale = 0.0  # largest |loss| seen
         self._last: dict = {}  # layer id -> latest LayerStats
 
     @staticmethod
@@ -84,11 +85,13 @@ class Analyzer:
             if len(self._losses) >= 10:
                 mean = statistics.fmean(self._losses)
                 std = statistics.pstdev(self._losses)
-                spike = loss > mean + 3 * std
+                # also require 1% of the run's loss scale, so noise on a near-zero loss is not a spike
+                spike = loss - mean > max(3 * std, 0.01 * self._loss_scale)
                 ev = {"loss": loss, "mean": mean, "std": std, "window": len(self._losses)}
             self._set(frame.step, None, "loss_spike", spike,
                       f"loss spiked to {loss:.3g} (recent mean {ev.get('mean', 0):.3g})", ev, out)
             self._losses.append(loss)
+            self._loss_scale = max(self._loss_scale, abs(loss))
         else:
             self._active.discard((None, "loss_spike"))
         frame.alerts.extend(out)
