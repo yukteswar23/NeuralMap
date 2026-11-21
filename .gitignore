@@ -4,3 +4,7 @@ __pycache__/
 .pytest_cache/
 report_out/
 data/
+build/
+dist/
+*.whl
+node_modules/

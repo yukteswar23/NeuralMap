@@ -19,7 +19,7 @@ The core package (record, replay, report, synthetic runs) needs only numpy and m
 ```python
 import neuralmap
 
-nm = neuralmap.watch(model)                 # opens the atlas at http://127.0.0.1:7070
+nm = neuralmap.watch(model)                 # serves the atlas at http://127.0.0.1:7070
 for x, y in loader:
     loss = loss_fn(model(x), y)
     opt.zero_grad(); loss.backward(); opt.step()
@@ -29,18 +29,20 @@ nm.close()
 
 `watch` samples one step in every `every` (default 10). Step 0 is always sampled. On the other steps the hooks do nothing. Each run is recorded under `.neuralmap/runs/<timestamp>-<name>/`, so it survives the process.
 
-Useful options: `watch(model, every=10, name="exp1", serve=False, port=7070, max_units=128, topk=8, decode=fn)`. `decode` turns one input row into a string (for example token ids to text), so the inspector can show top-activating inputs as text.
+Useful options: `watch(model, every=10, name="exp1", serve=False, host="127.0.0.1", port=7070, token=None, open_browser=False, max_units=128, topk=8, decode=fn)`. If the port is taken, the next free one (up to +10) is used, and the URL is printed. `decode` turns one input row into a string (for example token ids to text), so the inspector can show top-activating inputs as text.
 
 ## Try it without your own model
 
 ```bash
 neuralmap demo chargpt              # tiny GPT on Darwin; watch attention heads specialise
 neuralmap demo mnist                # small CNN; conv feature maps and channel pillars
-neuralmap synth runs/synthetic      # a synthetic run with dead / exploding layers, no torch needed
+neuralmap synth runs/synthetic      # a synthetic run with a dead and a vanishing-gradient layer, no torch needed
 neuralmap serve runs/synthetic
 ```
 
 ![MNIST CNN: conv feature maps and channel pillars](docs/images/atlas-mnist.png)
+
+The mnist demo downloads MNIST into `./data` via torchvision when it can; set `NEURALMAP_SYNTHETIC_MNIST=1` (or run offline) to use built-in synthetic digits instead.
 
 Demo flags: `--steps`, `--every`, `--device cpu|cuda`, `--no-serve`, `--keep-serving`, `--open`. Ctrl+C during a demo stops training and still saves the run.
 
@@ -53,15 +55,15 @@ NeuralMap atlas: http://127.0.0.1:7070/
 Remote? ssh -L 7070:localhost:7070 you@gpu-box
 ```
 
-Run that `ssh -L` command on your laptop, then open `http://localhost:7070`. If you bind to a public interface instead (`--host 0.0.0.0`), a random access token is generated and the URL includes `?token=...`. The token is then kept in an HttpOnly cookie.
+Run that `ssh -L` command on your laptop, then open `http://localhost:7070`. If you bind to a public interface instead (`neuralmap serve --host 0.0.0.0`, or `watch(model, host="0.0.0.0")`), a random access token is generated and the URL includes `?token=...`. The token is then kept in an HttpOnly cookie.
 
 You don't need a browser at all. Every run is a plain directory, so you can:
 
 ```bash
 neuralmap runs                                  # list recorded runs, newest first
 neuralmap serve                                 # replay the newest run
-neuralmap serve .neuralmap/runs/20261121-0547-chargpt
-neuralmap report .neuralmap/runs/20261121-0547-chargpt   # figures (PDF + 300 dpi PNG) + atlas.md
+neuralmap serve .neuralmap/runs/20261121-054716-chargpt
+neuralmap report .neuralmap/runs/20261121-054716-chargpt   # figures (PDF + 300 dpi PNG) + atlas.md
 ```
 
 `report` writes `atlas.md`, a Markdown table with one row per layer: kind, dead fraction, gradient norm, update ratio, role and the evidence for it. Next to it are figures for loss, gradient-norm and dead-fraction heatmaps, update ratios against the typical 1e-4 to 1e-2 band, per-head attention entropy, and activation histograms. These are a good fit for agents and terminals: Claude Code can read the Markdown and look at the PNGs.
@@ -73,7 +75,7 @@ neuralmap report .neuralmap/runs/20261121-0547-chargpt   # figures (PDF + 300 dp
 | tower | one slab per layer, in forward order, input at the top |
 | pillars | sampled units; height and colour show mean \|activation\| (blue low → yellow high), normalised per layer over the whole run |
 | short dark stubs | dead units (never active in the sampled batch) |
-| downward pulses / upward pulses | forward signal / backward gradient, brightness ∝ log gradient norm |
+| downward pulses / upward pulses | forward signal (more particles for stronger activation) / backward gradient (brightness ∝ log gradient norm) |
 | rings with arcs and threads | attention heads; tiles show 16×16 attention patterns |
 | tiles on conv layers | feature maps of the first sample |
 | red outline | an active alert on that layer |
@@ -129,7 +131,7 @@ An attention layer is labelled by its most common specialised head. Its evidence
                                     neuralmap report ◄── RunReader ◄── run dir ──► matplotlib figures + atlas.md
 ```
 
-- **Low overhead.** Statistics are computed on the device. They are moved to the host in one transfer per sampled step. Weight snapshots for update ratios are copied asynchronously into pinned host buffers. Steps that are not sampled cost one boolean check per hook.
+- **Low overhead.** Statistics are computed on the device. They are moved to the host in one batched transfer per sampled step; only the loss value, top-k sample decoding and occasional histogram re-ranging add small extra syncs. Weight snapshots for update ratios are copied asynchronously into pinned host buffers. Steps that are not sampled cost one boolean check per hook.
 - **Framework-neutral protocol.** The front-end and the report only see `protocol.py` dataclasses serialised as JSON. Adapters for other frameworks plug in at that point.
 - **Honest about gaps.** Layers whose hooks fail are marked unsupported. Missing, NaN and trimmed data each have their own visual state and are never drawn as zero.
 
@@ -138,7 +140,7 @@ An attention layer is labelled by its most common specialised head. Its evidence
 ```bash
 pip install -e ".[torch,dev]"
 python -m pytest -q
-node --test tests/web/*.test.mjs
+node --test tests/web/*.test.mjs    # POSIX shell glob; in PowerShell list the files
 ```
 
 ## Roadmap
