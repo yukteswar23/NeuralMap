@@ -1,6 +1,7 @@
 // Bottom transport bar: play/pause, a step-axis scrubber (canvas: faint loss trace, red alert ticks,
 // yellow cursor), the step readout and a LIVE button that re-enables follow.
-// Keyboard: space play/pause, ← / → one frame (shift: 10), Home / End, L live.
+// Keyboard: space play/pause, ← / → one frame (shift or PageUp / PageDown: 10), Home / End, L live.
+// The scrubber is a focusable ARIA slider (Tab to it); the keys work globally and while it is focused.
 // Replay "play" advances the cursor at PLAY_FPS; each step is a 'user' cursor move of +1 (pulses).
 
 import { prepCanvas, niceTicks, fmtTick, STYLE } from './charts.js';
@@ -23,6 +24,8 @@ export function keyAction(e) {
     case ' ': case 'Spacebar': return { type: 'toggle' };
     case 'ArrowLeft': return { type: 'step', delta: e.shiftKey ? -10 : -1 };
     case 'ArrowRight': return { type: 'step', delta: e.shiftKey ? 10 : 1 };
+    case 'PageDown': return { type: 'step', delta: -10 };
+    case 'PageUp': return { type: 'step', delta: 10 };
     case 'Home': return { type: 'home' };
     case 'End': return { type: 'end' };
     case 'l': case 'L': return { type: 'live' };
@@ -69,7 +72,7 @@ export class Timeline {
         <div class="tl-step"><span class="k">STEP</span><span class="v">—</span></div>
         <div class="tl-idx">— / —</div>
       </div>
-      <div class="tl-track" role="slider" tabindex="-1" aria-label="frame" aria-valuemin="0">
+      <div class="tl-track" role="slider" tabindex="0" aria-label="training step (frame)" aria-valuemin="0" aria-orientation="horizontal">
         <canvas class="tl-canvas"></canvas>
       </div>
       <button class="tl-live" type="button" title="follow the newest frame  (L)">LIVE</button>
@@ -100,12 +103,18 @@ export class Timeline {
       else if (a.type === 'live') this.goLive();
     };
     window.addEventListener('keydown', this._key);
+    // A focused <button> (e.g. LIVE after a click) is activated by space on keyup in some browsers even when
+    // keydown was handled: swallow that keyup so space never toggles twice.
+    window.addEventListener('keyup', (e) => {
+      if ((e.key === ' ' || e.key === 'Spacebar') && e.target?.tagName === 'BUTTON' && keyAction(e)) e.preventDefault();
+    });
 
     const data = () => { this._dirtyData = true; this._schedule(); };
     store.addEventListener('frames', data);
     store.addEventListener('frame', data);
     store.addEventListener('graph', data);
     store.addEventListener('cursor', () => this._schedule());
+    store.addEventListener('follow', () => this._schedule());
     if (typeof ResizeObserver !== 'undefined') {
       this._ro = new ResizeObserver(() => this._schedule());
       this._ro.observe(this.$track);
@@ -182,6 +191,7 @@ export class Timeline {
     this.$live.textContent = behind > 0 ? `LIVE +${behind}` : 'LIVE';
     this.$track.setAttribute('aria-valuemax', String(Math.max(0, n - 1)));
     this.$track.setAttribute('aria-valuenow', String(Math.max(0, s.cursor)));
+    this.$track.setAttribute('aria-valuetext', f ? `step ${f.step} (frame ${s.cursor + 1} of ${n})` : 'no frames');
     this.el.classList.toggle('empty', !n);
   }
 

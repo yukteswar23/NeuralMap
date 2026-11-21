@@ -42,18 +42,26 @@ export function stepEdges(steps) {
 
 const sameEdges = (a, b) => a === b || (a.length === b.length && a.every((x, k) => x === b[k]));
 
-/** Redistribute counts on edges `src` onto `dst` bins by overlap fraction (mass preserving). */
+/**
+ * Redistribute counts on edges `src` onto `dst` bins by overlap fraction (mass preserving). Both edge
+ * arrays must be ascending; one merged sweep over them makes this O(src + dst) instead of O(src x dst)
+ * (non-uniform edges are the norm once the recorder re-ranges a layer's histogram).
+ */
 export function rebin(counts, src, dst) {
-  const out = new Array(dst.length - 1).fill(0);
+  const nd = dst.length - 1;
+  const out = new Array(Math.max(0, nd)).fill(0);
+  let j = 0;
   for (let i = 0; i < counts.length; i++) {
     const c = counts[i];
     if (!isNum(c) || c === 0) continue;
     const a = src[i], b = src[i + 1];
     const wdt = b - a;
     if (!(wdt > 0)) continue;
-    for (let j = 0; j < out.length; j++) {
-      const lo = Math.max(a, dst[j]), hi = Math.min(b, dst[j + 1]);
-      if (hi > lo) out[j] += (c * (hi - lo)) / wdt;
+    while (j > 0 && dst[j] > a) j--;                  // tolerate a non-monotone src (stay correct)
+    while (j < nd && dst[j + 1] <= a) j++;            // first dst bin that ends after a
+    for (let k = j; k < nd && dst[k] < b; k++) {
+      const lo = Math.max(a, dst[k]), hi = Math.min(b, dst[k + 1]);
+      if (hi > lo) out[k] += (c * (hi - lo)) / wdt;
     }
   }
   return out;
@@ -123,14 +131,16 @@ export function unitIndex(node, unit) {
 /**
  * Role badge. analysis.py marks heuristic interpretations with hypothesis=true and measured facts with
  * hypothesis=false. Hand-written roles (synth) may carry the hypothesis as a string next to measured
- * evidence. -> {badge: 'MEASURED'|'HYPOTHESIS', note: string|null}
+ * evidence. A role without a hypothesis field makes no claim and gets no badge.
+ * -> {badge: 'MEASURED'|'HYPOTHESIS'|null, note: string|null}
  */
 export function roleBadge(role) {
   if (!role) return null;
   const h = role.hypothesis;
   if (h === true) return { badge: 'HYPOTHESIS', note: null };
+  if (h === false) return { badge: 'MEASURED', note: null };
   if (typeof h === 'string' && h.trim()) return { badge: 'MEASURED', note: h };
-  return { badge: 'MEASURED', note: null };
+  return { badge: null, note: null };                 // no claim either way: no badge
 }
 
 /** Classify a top-k sample: 'text' (decoded string), 'tokens' (int ids), 'image' ({image: b64}) or 'unknown'. */

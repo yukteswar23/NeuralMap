@@ -7,6 +7,7 @@
 //            source: 'user' (setCursor: scrub / replay play), 'live' (followed a new live frame),
 //                    'bulk' (setFrames), 'replace' (the frame under the cursor was replaced),
 //                    'follow' (setFollow jumped to the newest frame)
+//   'follow' detail: {follow}        follow mode changed (space / LIVE / scrubbing off or onto the newest frame)
 //   'select' detail: {layer, unit}
 //   'roles'  detail: {roles, topk}
 //
@@ -87,7 +88,9 @@ export class Store extends EventTarget {
   setMeta(meta, live = this.live) {
     this.meta = meta ?? {};
     this.live = !!live;
+    const was = this.follow;
     this.follow = this.live;
+    if (this.follow !== was) this._emit('follow', { follow: this.follow });
   }
 
   setGraph(g) {
@@ -222,13 +225,17 @@ export class Store extends EventTarget {
   setCursor(i) {
     if (!this.frames.length) return;
     const c = Math.max(0, Math.min(this.frames.length - 1, Math.round(i)));
+    const was = this.follow;
     this.follow = this.live && c === this.frames.length - 1;
     this._moveCursor(c, true, 'user');
+    if (this.follow !== was) this._emit('follow', { follow: this.follow });
   }
 
   setFollow(on) {
+    const was = this.follow;
     this.follow = !!on;
     if (this.follow && this.frames.length) this._moveCursor(this.frames.length - 1, true, 'follow');
+    if (this.follow !== was) this._emit('follow', { follow: this.follow });
   }
 
   _moveCursor(c, force = false, source = 'user') {

@@ -1,7 +1,7 @@
 // node --test tests/web/charts.test.mjs — tick computation, label formatting and the colour ramp.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { niceStep, niceTicks, ticksWithin, logTicks, fmtTick, fmtPow10, fmtNum, superscript, rampRGB } from '../../neuralmap/web/src/charts.js';
+import { niceStep, niceTicks, ticksWithin, logTicks, fmtTick, fmtPow10, fmtNum, superscript, rampRGB, padDomain, seriesExtent } from '../../neuralmap/web/src/charts.js';
 
 const isNice = (step) => {
   const m = step / 10 ** Math.floor(Math.log10(step) + 1e-9);
@@ -93,4 +93,25 @@ test('ramp is luminance-monotone from near-black to yellow', () => {
   assert.deepEqual(rampRGB(1), [244, 228, 9]);
   assert.deepEqual(rampRGB(-3), rampRGB(0));
   assert.deepEqual(rampRGB(NaN), rampRGB(0));
+});
+
+test('seriesExtent: on a log axis, exact zeros are data on the floor, not missing values', () => {
+  const pts = (ys) => [{ points: ys.map((y, i) => ({ x: i * 10, y })) }];
+  const allZero = seriesExtent(pts([0, 0, 0]), true);
+  assert.equal(allZero.n, 0); assert.equal(allZero.floor, 3);              // dead layer: drawn, not "no data"
+  const missing = seriesExtent(pts([null, NaN, null]), true);
+  assert.equal(missing.n, 0); assert.equal(missing.floor, 0);              // genuinely nothing recorded
+  const mixed = seriesExtent(pts([1e-3, 0, 1e-1, null]), true);
+  assert.equal(mixed.n, 2); assert.equal(mixed.floor, 1);
+  assert.equal(mixed.ylo, 1e-3); assert.equal(mixed.yhi, 1e-1);
+  assert.equal(mixed.xlo, 0); assert.equal(mixed.xhi, 30);
+  const lin = seriesExtent(pts([0, -1, 2]), false);                       // linear axis: zeros are ordinary
+  assert.equal(lin.n, 3); assert.equal(lin.floor, 0); assert.equal(lin.ylo, -1);
+});
+
+test('padDomain widens a single-frame domain instead of producing an empty scale', () => {
+  assert.deepEqual(padDomain(40, 40), [39, 41]);
+  assert.deepEqual(padDomain(0, 100), [0, 100]);
+  assert.deepEqual(padDomain(5, 1), [1, 5]);
+  assert.equal(padDomain(NaN, 1), null);
 });

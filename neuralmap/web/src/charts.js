@@ -26,6 +26,7 @@ export const STYLE = {
 // pure helpers
 // ------------------------------------------------------------------------------------------------
 
+const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
 const NICE = [1, 2, 5];
 const clean = (v) => Number(v.toPrecision(12));        // strip float noise from i*step products
 
@@ -99,6 +100,36 @@ export function logTicks(lo, hi) {
   const exps = [];
   for (let e = e0; ; e += every) { exps.push(e); if (e >= e1) break; }
   return { ticks: exps.map((e) => 10 ** e), exps, lo: 10 ** exps[0], hi: 10 ** exps[exps.length - 1] };
+}
+
+/** Pad a degenerate (single-value) domain so a scale can be built: [v, v] -> [v - 1, v + 1]. */
+export function padDomain(lo, hi) {
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+  if (lo > hi) [lo, hi] = [hi, lo];
+  return hi > lo ? [lo, hi] : [lo - 1, hi + 1];
+}
+
+/**
+ * Data extent of line-chart series. On a log axis, finite values <= 0 (an exactly-zero gradient of a dead
+ * layer is the typical case) cannot be placed, but they ARE data: they are counted in `floor` and drawn
+ * as markers on the axis floor, never confused with missing values (null / NaN), which are skipped.
+ * -> {xlo, xhi, ylo, yhi, n (plottable), floor (log-axis values <= 0)}
+ */
+export function seriesExtent(series, logY = false) {
+  let xlo = Infinity, xhi = -Infinity, ylo = Infinity, yhi = -Infinity, n = 0, floor = 0;
+  for (const s of series ?? []) {
+    for (const p of s.points ?? []) {
+      if (!isNum(p.x)) continue;
+      if (p.x < xlo) xlo = p.x;
+      if (p.x > xhi) xhi = p.x;
+      if (!isNum(p.y)) continue;
+      if (logY && p.y <= 0) { floor++; continue; }
+      n++;
+      if (p.y < ylo) ylo = p.y;
+      if (p.y > yhi) yhi = p.y;
+    }
+  }
+  return { xlo, xhi, ylo, yhi, n, floor };
 }
 
 const SUP = { '-': '⁻', 0: '⁰', 1: '¹', 2: '²', 3: '³', 4: '⁴', 5: '⁵', 6: '⁶', 7: '⁷', 8: '⁸', 9: '⁹' };
@@ -237,8 +268,8 @@ function drawAxes(ctx, dpr, plot, { xt, yt, x, y, xLabel, yLabel, yFmt, xFmt }) 
     if (px < x0 - 0.5 || px > x1 + 0.5) return;
     const s = xFmt(v);
     const tw = ctx.measureText(s).width;
-    let ax = px;
-    if (i === xs.length - 1 && px + tw / 2 > x1 + plot.x * 0.2 + 8) ax = x1 + 8 - tw / 2;   // keep inside the canvas
+    // the last label may hang past the plot into the right margin, but never past the canvas edge
+    const ax = i === xs.length - 1 ? Math.min(px, (ctx.canvas.clientWidth || x1 + 12) - 1 - tw / 2) : px;
     if (ax - tw / 2 < lastRight + 6) return;                  // never overlap labels
     ctx.fillText(s, ax, y1 + 5);
     lastRight = ax + tw / 2;
@@ -265,8 +296,6 @@ function drawEmpty(ctx, plot, message) {
   ctx.fillText(message, plot.x + plot.w / 2, plot.y + plot.h / 2);
 }
 
-const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
-
 // ------------------------------------------------------------------------------------------------
 // charts
 // ------------------------------------------------------------------------------------------------
@@ -285,23 +314,19 @@ export function lineChart(canvas, series, {
   const showLegend = legend && named.length > 1;
   const plot = plotRect(w, h, showLegend ? { ...margin, t: margin.t + 12 } : margin);   // legend strip above the plot
   const ok = (v) => isNum(v) && (!logY || v > 0);
-  let xlo = Infinity, xhi = -Infinity, ylo = Infinity, yhi = -Infinity, n = 0;
-  for (const s of series ?? []) {
-    for (const p of s.points ?? []) {
-      if (!isNum(p.x)) continue;
-      if (p.x < xlo) xlo = p.x; if (p.x > xhi) xhi = p.x;
-      if (!ok(p.y)) continue;
-      n++;
-      if (p.y < ylo) ylo = p.y; if (p.y > yhi) yhi = p.y;
-    }
-  }
+  let { xlo, xhi, ylo, yhi, n, floor } = seriesExtent(series, logY);
   if (xDomain && isNum(xDomain[0]) && isNum(xDomain[1])) [xlo, xhi] = xDomain;
-  const haveX = isNum(xlo) && isNum(xhi);
-  if (haveX && xhi === xlo) { xlo -= 1; xhi += 1; }
+  const xd = padDomain(xlo, xhi);
+  const haveX = !!xd;
+  if (haveX) [xlo, xhi] = xd;
   const xt = haveX ? ticksWithin(xlo, xhi, 5) : null;
   const x = haveX ? scaleLinear(xlo, xhi, plot.x, plot.x + plot.w) : () => NaN;
 
-  if (!n) {
+  if (!n && floor) {
+    // log axis, every recorded value is <= 0: a real measurement (e.g. a dead layer's zero gradient)
+    if (band) { ylo = band[0]; yhi = band[1]; } else if (yDomain) [ylo, yhi] = yDomain; else { ylo = 1e-8; yhi = 1; }
+  }
+  if (!n && !floor) {
     // skeleton: x axis only (still aligned with the sibling charts) + explicit message
     const yt0 = yDomain ? ticksWithin(yDomain[0], yDomain[1], 3) : null;
     const y0 = yDomain ? scaleLinear(yDomain[0], yDomain[1], plot.y + plot.h, plot.y) : () => NaN;
@@ -317,8 +342,10 @@ export function lineChart(canvas, series, {
     if (band) { lo = Math.min(lo, band[0]); hi = Math.max(hi, band[1]); }
     if (yDomain) [lo, hi] = yDomain;
     const lt = logTicks(lo, hi);
-    y = scaleLog(lt.lo, lt.hi, plot.y + plot.h, plot.y);
-    yt = lt.ticks;
+    const ly = scaleLog(lt.lo, lt.hi, plot.y + plot.h, plot.y);
+    const yFloor = plot.y + plot.h - 3;               // values <= 0 sit on the axis floor (markers only)
+    y = (v) => (v > 0 ? ly(v) : isNum(v) ? yFloor : NaN);
+    yt = n ? lt.ticks : [];                           // all-zero data: decades would be invented, show none
     const ex = new Map(lt.ticks.map((t, i) => [t, lt.exps[i]]));
     yFmt = (v) => fmtPow10(ex.get(v));
   } else {
@@ -381,8 +408,28 @@ export function lineChart(canvas, series, {
       pen = true;
     }
     ctx.stroke();
+    if (floor) {
+      // values <= 0 on the log axis: hollow down-triangles on the floor, one per recorded zero
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (const p of pts) {
+        if (!isNum(p.x) || !isNum(p.y) || p.y > 0) continue;
+        const px = x(p.x), py = plot.y + plot.h - 3;
+        ctx.moveTo(px - 2.5, py - 2.5); ctx.lineTo(px + 2.5, py - 2.5); ctx.lineTo(px, py + 1.5); ctx.closePath();
+      }
+      ctx.stroke();
+    }
   }
   ctx.restore();
+
+  if (floor) {
+    ctx.font = STYLE.small;
+    ctx.fillStyle = STYLE.tick;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(n ? `▿ = 0 (${floor} step${floor === 1 ? '' : 's'}, below the log axis)`
+      : `▿ all ${floor} recorded value${floor === 1 ? '' : 's'} = 0 (log axis floor)`, plot.x + 4, plot.y + 2);
+  }
 
   if (showLegend) {
     ctx.font = STYLE.small;
@@ -401,7 +448,7 @@ export function lineChart(canvas, series, {
       lx -= 10;
     }
   }
-  return { ok: true, plot, x, y, dpr };
+  return { ok: true, plot, x, y, dpr, floor };
 }
 
 /**
@@ -422,7 +469,12 @@ export function heatmap(canvas, matrix, {
   if (hi === null) { hi = -Infinity; for (const r of matrix ?? []) for (const v of r) if (isNum(v) && v > hi) hi = v; }
   const xe = xEdges ?? Array.from({ length: cols + 1 }, (_, i) => i);
   const ye = yEdges ?? Array.from({ length: rows + 1 }, (_, i) => i);
-  const [xlo, xhi] = xDomain ?? [xe[0], xe[cols] ?? 1];
+  // a single recorded frame gives xDomain [s, s]: widen to its column (or pad) instead of drawing nothing
+  let [xlo, xhi] = xDomain ?? [xe[0], xe[cols] ?? 1];
+  if (isNum(xlo) && isNum(xhi) && !(xhi > xlo)) {
+    const a = xe[0], b = xe[cols];
+    [xlo, xhi] = isNum(a) && isNum(b) && b > a && a <= xlo && b >= xhi ? [a, b] : padDomain(xlo, xhi);
+  }
   const xt = isNum(xlo) && isNum(xhi) && xhi > xlo ? ticksWithin(xlo, xhi, 5) : null;
   const x = xt ? scaleLinear(xlo, xhi, plot.x, plot.x + plot.w) : () => NaN;
   if (!rows || !cols || !isNum(hi) || !isNum(ye[0])) {

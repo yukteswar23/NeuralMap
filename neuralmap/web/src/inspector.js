@@ -16,6 +16,7 @@ import { toPoints, valueAt, histMatrix, unitIndex, roleBadge, sampleKind, recent
   fmtShape, escapeHtml } from './series.js';
 import { keyAction } from './timeline.js';
 import { alertName } from './hud.js';
+import { FULL_PAYLOAD_FRAMES, UNIT_ACT_FRAMES } from './store.js';
 
 const ALERT_WINDOW = 5;                       // same "active" window as the 3D alert outlines
 const UPDATE_BAND = [1e-4, 1e-2];             // typical ‖ΔW‖/‖W‖ per step
@@ -137,6 +138,8 @@ export class Inspector {
     if (!node) { s.select(null, null); return; }
     this.node = node;
     this.parts = [];
+    this.$unitHost = null;                      // never build a unit view into a previous layer's host
+    this.$unit = null;
     this.$body.innerHTML = '';
     this.$body.scrollTop = 0;
     this._header(node);
@@ -151,8 +154,8 @@ export class Inspector {
         ? `<b>NOT RECORDED</b> — the recorder does not support <code>${escapeHtml(node.meta?.class ?? node.kind)}</code> layers, so no activation, gradient or update statistics were captured.`
         : (s.frames.length ? '<b>NO DATA</b> — no recorded frame contains statistics for this layer.' : '<b>WAITING</b> — no frames recorded yet.')));
       this.$body.append(sec.root);
-      if (!unsupported && !s.frames.length) {
-        // live run without frames: rebuild once data shows up
+      if (!unsupported) {
+        // live run: rebuild as soon as a frame carries statistics for this layer
         this.parts.push({ name: 'wait', data: () => { if (hasStats(s.frames, node.id)) this._build(); } });
       }
       this._mark('data'); this._mark('roles');
@@ -204,7 +207,7 @@ export class Inspector {
         if (!b) { body.innerHTML = '<p class="msg">No role assigned yet — roles are computed from the recorded statistics as training runs.</p>'; return; }
         const heads = Array.isArray(r.heads) ? r.heads : [];
         body.innerHTML = `
-          <div class="role-line"><span class="badge ${b.badge === 'HYPOTHESIS' ? 'hyp' : 'meas'}">${b.badge}</span><span class="role-name">${escapeHtml(r.role)}</span></div>
+          <div class="role-line">${b.badge ? `<span class="badge ${b.badge === 'HYPOTHESIS' ? 'hyp' : 'meas'}">${b.badge}</span>` : ''}<span class="role-name">${escapeHtml(r.role)}</span></div>
           ${r.evidence ? `<p class="evidence"><span class="dim">EVIDENCE</span> ${escapeHtml(r.evidence)}</p>` : ''}
           ${b.note ? `<div class="role-line sub"><span class="badge hyp">HYPOTHESIS</span><span class="note">${escapeHtml(b.note)}</span></div>` : ''}
           ${heads.length ? `<table class="heads-roles"><tbody>${heads.map((h) => `
@@ -335,7 +338,7 @@ export class Inspector {
     this._timeChart('grad', 'GRADIENT NORM ‖∇W‖₂', {
       caption: 'L2 norm of the weight gradient at each recorded step (log scale).',
       draw: (cv) => {
-        pts = toPoints(g, { positive: true });
+        pts = toPoints(g);                          // zeros kept: drawn on the log floor
         return lineChart(cv, [{ points: pts, color: '#f2f2f2' }], { xLabel: 'training step', yLabel: '‖∇W‖₂', logY: true,
           xDomain: this.xDomain, empty: 'NO GRADIENT RECORDED' });
       },
@@ -352,7 +355,7 @@ export class Inspector {
     this._timeChart('update', 'UPDATE RATIO ‖ΔW‖/‖W‖', {
       caption: 'Relative weight change per optimiser step (log scale). Shaded: typical range 10⁻⁴–10⁻²; below it weights are stalling, above it training may be unstable.',
       draw: (cv) => {
-        pts = toPoints(u, { positive: true });
+        pts = toPoints(u);
         return lineChart(cv, [{ points: pts, color: '#f2f2f2' }], { xLabel: 'training step', yLabel: '‖ΔW‖/‖W‖', logY: true,
           band: UPDATE_BAND, bandLabel: 'typical', xDomain: this.xDomain, empty: 'NO UPDATE RATIO RECORDED' });
       },
@@ -376,7 +379,7 @@ export class Inspector {
         const maps = st?.feature_maps;
         if (!Array.isArray(maps) || !maps.length) {
           cells = [];
-          grid.innerHTML = `<p class="msg">${f?.trimmed?.payload ? '<b>TRIMMED</b> — thumbnails are kept for the newest 200 frames only.' : '<b>NO DATA</b> — no feature maps recorded at this step.'}</p>`;
+          grid.innerHTML = `<p class="msg">${f?.trimmed?.payload ? `<b>TRIMMED</b> — thumbnails are kept for the newest ${FULL_PAYLOAD_FRAMES} frames only.` : '<b>NO DATA</b> — no feature maps recorded at this step.'}</p>`;
           sec.ro.textContent = '';
           return;
         }
@@ -431,7 +434,7 @@ export class Inspector {
         ent.forEach((e, h) => {
           const R = rows[h];
           const ok = patternTile(R.cv, a.patterns?.[h]);
-          R.cv.title = ok ? '' : (f.trimmed?.payload ? 'pattern trimmed (older than 200 frames)' : 'no pattern recorded');
+          R.cv.title = ok ? '' : (f.trimmed?.payload ? `pattern trimmed (older than ${FULL_PAYLOAD_FRAMES} frames)` : 'no pattern recorded');
           const v = isNum(e) ? Math.max(0, Math.min(1, e)) : null;
           R.bar.style.width = v === null ? '0' : `${(v * 100).toFixed(1)}%`;
           R.bar.parentElement.classList.toggle('na', v === null);
@@ -450,7 +453,8 @@ export class Inspector {
       height: 128,
       caption: 'Normalised attention entropy per head; falling entropy = the head is sharpening onto specific keys.',
       draw: (cv) => {
-        const n = Math.max(nHeads, ...hist.map((e) => e.v?.entropy?.length ?? 0));
+        let n = nHeads;                         // a loop, not Math.max(...spread): live runs reach 1e5 frames
+        for (const e of hist) { const k = e.v?.entropy?.length ?? 0; if (k > n) n = k; }
         series = Array.from({ length: n }, (_, h) => ({
           points: toPoints(hist, { pick: (v) => v.entropy?.[h] }), color: HEAD_COLORS[h % HEAD_COLORS.length], label: `H${h}`,
         }));
@@ -499,7 +503,7 @@ export class Inspector {
     const lw = Math.max(1, Math.round(dpr)) / dpr;
     if (!ua || !ua.length) {
       ctx.fillStyle = STYLE.empty; ctx.font = STYLE.font; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      ctx.fillText(f?.trimmed?.units ? 'UNIT DATA TRIMMED (OLDER THAN 2000 FRAMES)' : 'NO UNIT DATA AT THIS STEP', w / 2, h / 2);
+      ctx.fillText(f?.trimmed?.units ? `UNIT DATA TRIMMED (OLDER THAN ${UNIT_ACT_FRAMES} FRAMES)` : 'NO UNIT DATA AT THIS STEP', w / 2, h / 2);
       return null;
     }
     const runMax = this.store.runStats.unitMax.get(this.layer) ?? 0;
@@ -601,7 +605,7 @@ export class Inspector {
   _renderTopk(list, ro, unit) {
     const all = this.store.topk?.[this.layer];
     const entries = all?.[String(unit)];
-    if (!all) {
+    if (!all || !Object.keys(all).length) {
       ro.textContent = '';
       list.innerHTML = '<p class="msg"><b>NONE</b> — no top-k inputs recorded for this layer (inputs need a text decoder, token ids or images).</p>';
       return;

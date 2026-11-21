@@ -36,6 +36,50 @@ test('rebin preserves mass', () => {
   assert.equal(rebin([1, 2, 3], [0, 1, 2, 3], [-1, 4]).reduce((a, b) => a + b), 6);
 });
 
+// O(src x dst) reference: the sweep must give the same answer on arbitrary (re-ranged) edges
+function rebinRef(counts, src, dst) {
+  const out = new Array(dst.length - 1).fill(0);
+  counts.forEach((c, i) => {
+    const a = src[i], b = src[i + 1];
+    if (!Number.isFinite(c) || !(b > a)) return;
+    for (let j = 0; j < out.length; j++) {
+      const lo = Math.max(a, dst[j]), hi = Math.min(b, dst[j + 1]);
+      if (hi > lo) out[j] += (c * (hi - lo)) / (b - a);
+    }
+  });
+  return out;
+}
+test('rebin sweep matches the brute-force overlap on random non-uniform edges', () => {
+  let seed = 7;
+  const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+  const edges = (n, lo, hi) => {
+    const e = [lo];
+    for (let i = 0; i < n; i++) e.push(e[e.length - 1] + rnd() * (hi - lo) / n * 2);
+    return e;
+  };
+  for (let t = 0; t < 200; t++) {
+    const src = edges(32, -5 + rnd() * 4, 5), dst = edges(1 + Math.floor(rnd() * 40), -8 + rnd() * 6, 8);
+    const counts = Array.from({ length: 32 }, () => (rnd() < 0.2 ? 0 : Math.floor(rnd() * 1000)));
+    const got = rebin(counts, src, dst), want = rebinRef(counts, src, dst);
+    assert.equal(got.length, want.length);
+    got.forEach((v, i) => assert.ok(Math.abs(v - want[i]) < 1e-9 * Math.max(1, want[i]), `case ${t} bin ${i}: ${v} vs ${want[i]}`));
+  }
+});
+
+test('histMatrix re-bins frames whose edges were re-ranged by the recorder (mass kept per column)', () => {
+  const e1 = Array.from({ length: 33 }, (_, i) => -1 + i / 16);   // [-1, 1]
+  const e2 = Array.from({ length: 33 }, (_, i) => -4 + i / 4);    // re-ranged to [-4, 4]
+  const c = Array.from({ length: 32 }, (_, i) => i + 1);
+  const counts = [{ step: 0, v: c }, { step: 10, v: c }], edges = [{ step: 0, v: e1 }, { step: 10, v: e2 }];
+  const m = histMatrix(counts, edges, { rows: 32 });
+  assert.equal(m.yEdges[0], -4); assert.equal(m.yEdges[32], 4);
+  const total = c.reduce((a, b) => a + b, 0);
+  for (let col = 0; col < 2; col++) {
+    const mass = m.matrix.reduce((a, row) => a + (10 ** row[col] - 1), 0);
+    assert.ok(Math.abs(mass - total) < 1e-6, `column ${col}: ${mass}`);
+  }
+});
+
 const E = [-1, 0, 1, 2];
 test('histMatrix: rows = bins (bottom first), columns = steps, log10(1 + count), null where missing', () => {
   const counts = [{ step: 0, v: [9, 0, 99] }, { step: 10, v: null }, { step: 20, v: [0, 999, 0] }];
@@ -98,7 +142,7 @@ test('roleBadge: measured facts vs hypotheses (bool from analysis.py, string fro
   assert.deepEqual(roleBadge({ role: 'dead layer', hypothesis: false, evidence: 'x' }), { badge: 'MEASURED', note: null });
   assert.deepEqual(roleBadge({ role: 'attention: mixed head', hypothesis: true }), { badge: 'HYPOTHESIS', note: null });
   assert.deepEqual(roleBadge({ role: 'r', hypothesis: 'units act as detectors' }), { badge: 'MEASURED', note: 'units act as detectors' });
-  assert.deepEqual(roleBadge({ role: 'r' }), { badge: 'MEASURED', note: null });
+  assert.deepEqual(roleBadge({ role: 'r' }), { badge: null, note: null });   // no claim: no badge
   assert.equal(roleBadge(undefined), null);
 });
 

@@ -75,6 +75,7 @@ export class Hud {
     store.addEventListener('frames', data);
     store.addEventListener('frame', data);
     store.addEventListener('cursor', () => this._schedule());
+    store.addEventListener('follow', () => this._schedule());      // MODE: LIVE <-> LIVE · PAUSED
     this._schedule();
   }
 

@@ -176,3 +176,18 @@ test('a replay frame normalises identically however the cursor got there', () =>
   s.setCursor(29); s.setCursor(0); s.setCursor(5);
   assert.deepEqual(snap(), a);
 });
+
+test("follow changes emit 'follow' (HUD MODE must not go stale when space pauses a live run)", () => {
+  const s = new Store();
+  s.setMeta({}, true);
+  s.setFrames([frame(0), frame(10), frame(20)]);
+  const ev = [];
+  s.addEventListener('follow', (e) => ev.push(e.detail.follow));
+  s.setFollow(false);                  // space while following: no cursor move, but MODE must change
+  s.setFollow(false);                  // unchanged: no event
+  s.setFollow(true);
+  s.setCursor(0);                      // scrubbing back leaves follow
+  s.setCursor(1);                      // still not following: no event
+  s.setCursor(2);                      // landing on the newest frame re-enables it
+  assert.deepEqual(ev, [false, true, false, true]);
+});
