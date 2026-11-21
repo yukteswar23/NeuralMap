@@ -43,6 +43,7 @@ export class DataClient {
     this.nFrames = 0;            // position in the server's frame list (see header)
     this.lastStep = -Infinity;   // newest step delivered
     this.hasGraph = false;
+    this._graphKey = null;       // JSON of the last graph handed out (re-fetches deliver only changes)
     this._es = null;
     this._timer = null;
     this._closed = false;
@@ -99,6 +100,7 @@ export class DataClient {
     frames = this._accept(raw);
     this.nFrames = Math.max(this.nFrames, raw.length);
     this.hasGraph = !!graph;
+    this._graphKey = graph ? JSON.stringify(graph) : null;
     return { meta: meta ?? {}, graph: graph ?? null, frames, topk: topk ?? {}, roles: roles ?? {}, live: this.live };
   }
 
@@ -119,7 +121,8 @@ export class DataClient {
    * Live mode only. Opens the SSE stream with exponential-backoff reconnect.
    * On every `hello`: missing frames are filled from /api/frames?from=<nFrames> (retried with backoff on
    * failure; stream frames are held back meanwhile so delivery stays in order), the graph is re-fetched
-   * if none is known yet, and roles/topk are refreshed.
+   * (delivered only when it changed, e.g. `unsupported` flags added while disconnected), and roles/topk
+   * are refreshed.
    *
    *   onFrame(frame)        one live frame from the stream
    *   onFrames(frames)      a batch recovered by a gap fill (falls back to onFrame per frame)
@@ -176,12 +179,18 @@ export class DataClient {
       for (const f of pending) deliverOne(f);
     };
 
+    const deliverGraph = (g) => {
+      const key = JSON.stringify(g);
+      if (key === this._graphKey || this._closed) return;
+      this._graphKey = key;
+      this.hasGraph = true;
+      onGraph(g);
+    };
+
     const refreshAux = async () => {
       try {
-        if (!this.hasGraph) {
-          const g = await this._get('/api/graph', { optional: true });
-          if (g && !this.hasGraph) { this.hasGraph = true; onGraph(g); }
-        }
+        const g = await this._get('/api/graph', { optional: true });
+        if (g) deliverGraph(g);
         const [roles, topk] = await Promise.all([
           this._get('/api/roles', { optional: true }),
           this._get('/api/topk', { optional: true }),
@@ -210,7 +219,7 @@ export class DataClient {
       });
       es.addEventListener('graph', (ev) => {
         const g = parse(ev);
-        if (g) { this.hasGraph = true; onGraph(g); }
+        if (g) deliverGraph(g);
       });
       es.addEventListener('roles', (ev) => { const r = parse(ev); if (r) onRoles(r); });
       es.addEventListener('frame', (ev) => {

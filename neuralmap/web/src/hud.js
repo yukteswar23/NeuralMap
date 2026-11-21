@@ -1,9 +1,10 @@
 // Top-left instrument block: brand, MODEL / PARAMS, MODE (LIVE / REPLAY / PLAYING ...), STEP, LOSS with a
-// 120x24 sparkline, FRAMES, the visual-encoding legend and the alert feed (last 6 up to the cursor, red;
-// click one to jump there). Redraws only on store events, coalesced to one update per animation frame.
+// 120x24 sparkline, SPEED (steps/s over the last 10 frames up to the cursor, from frame wall time t),
+// FRAMES, the visual-encoding legend and the alert feed (last 6 up to the cursor, red; click one to jump
+// there). Redraws only on store events, coalesced to one update per animation frame.
 
 import { prepCanvas, fmtNum } from './charts.js';
-import { lossPoints, envelope, recentAlerts, escapeHtml } from './series.js';
+import { lossPoints, envelope, recentAlerts, escapeHtml, throughput } from './series.js';
 
 const ALERT_NAME = {
   dead: 'DEAD', saturated: 'SATURATED', vanishing_grad: 'VANISHING ∇', exploding_grad: 'EXPLODING ∇',
@@ -40,6 +41,7 @@ export class Hud {
         <dt>PARAMS</dt><dd class="params">—</dd>
         <dt>STEP</dt><dd><span class="step">—</span><span class="dim last"></span></dd>
         <dt>LOSS</dt><dd class="lossrow"><span class="loss">—</span><canvas class="spark" width="${SPARK_W}" height="${SPARK_H}"></canvas></dd>
+        <dt>SPEED</dt><dd class="tput">—</dd>
         <dt>FRAMES</dt><dd><span class="frames">0</span><span class="dim every"></span></dd>
       </dl>
       <div class="sec">ENCODING</div>
@@ -59,7 +61,7 @@ export class Hud {
     const q = (s) => el.querySelector(s);
     this.$ = {
       model: q('.model'), sub: q('.sub'), mode: q('.mode'), params: q('.params'), step: q('.step'),
-      last: q('.last'), loss: q('.loss'), spark: q('.spark'), frames: q('.frames'), every: q('.every'),
+      last: q('.last'), tput: q('.tput'), loss: q('.loss'), spark: q('.spark'), frames: q('.frames'), every: q('.every'),
       alerts: q('.alerts'), nalerts: q('.nalerts'),
     };
     this.$.alerts.addEventListener('click', (e) => {
@@ -112,6 +114,8 @@ export class Hud {
     $.frames.textContent = String(fr.length);
     $.every.textContent = s.meta?.every ? ` · EVERY ${s.meta.every}` : '';
     $.loss.textContent = f ? fmtNum(f.loss, 4) : '—';
+    const sps = throughput(fr, s.cursor);              // recent window up to the cursor; null -> —
+    $.tput.textContent = sps === null ? '—' : `${fmtNum(sps, 3)} STEPS/S`;
     if (this._dirty.data) {
       this._dirty.data = false;
       this._env = envelope(lossPoints(fr), SPARK_W - 4);
@@ -159,8 +163,8 @@ export class Hud {
     this._alertKey = key;
     this.$.nalerts.textContent = list.length ? '' : '· NONE UP TO THIS STEP';
     this.$.alerts.innerHTML = list.map((a) => `
-      <li data-step="${a.step}" data-layer="${escapeHtml(a.layer ?? '')}" title="${escapeHtml(a.message ?? '')}">
-        <span class="a-step">${a.step}</span><span class="a-kind">${escapeHtml(alertName(a.kind))}</span><span class="a-layer">${escapeHtml(a.layer ?? 'model')}</span>
+      <li data-step="${escapeHtml(a.step)}" data-layer="${escapeHtml(a.layer ?? '')}" title="${escapeHtml(a.message ?? '')}">
+        <span class="a-step">${escapeHtml(a.step)}</span><span class="a-kind">${escapeHtml(alertName(a.kind))}</span><span class="a-layer">${escapeHtml(a.layer ?? 'model')}</span>
       </li>`).join('');
   }
 }

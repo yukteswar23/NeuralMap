@@ -202,3 +202,50 @@ export const fmtShape = (s) => (Array.isArray(s) && s.length ? `[${s.join('×')}
 export function escapeHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
+
+/**
+ * Training throughput in steps/s at frame index `upto`, from the wall time `t` (seconds) and `step` of
+ * the last `window` frames up to it. null when it cannot be computed (fewer than two frames with a
+ * finite t, or no positive elapsed time / step advance).
+ */
+export function throughput(frames, upto = frames.length - 1, window = 10) {
+  const end = Math.min(upto, frames.length - 1);
+  const pts = [];
+  for (let i = Math.max(0, end - window + 1); i <= end; i++) {
+    const f = frames[i];
+    if (Number.isFinite(f?.t) && Number.isFinite(f?.step)) pts.push(f);
+  }
+  if (pts.length < 2) return null;
+  const a = pts[0], b = pts[pts.length - 1];
+  const dt = b.t - a.t, ds = b.step - a.step;
+  return dt > 0 && ds > 0 ? ds / dt : null;
+}
+
+const MIN_OVERLAP = 0.6;     // fraction of the shorter sample two windows must share to count as one
+
+/** Longest k such that the last k characters of a equal the first k of b. */
+function suffixPrefix(a, b) {
+  for (let k = Math.min(a.length, b.length); k > 0; k--) if (a.endsWith(b.slice(0, k))) return k;
+  return 0;
+}
+
+/** True when two top-k samples show the same input: equal, or overlapping text windows (substring or shift). */
+export function sameSample(x, y) {
+  if (typeof x === 'string' && typeof y === 'string') {
+    if (x === y) return true;
+    const n = Math.min(x.length, y.length);
+    if (!n) return false;
+    if (x.includes(y) || y.includes(x)) return true;
+    return Math.max(suffixPrefix(x, y), suffixPrefix(y, x)) >= MIN_OVERLAP * n;
+  }
+  if (x && y && typeof x === 'object' && typeof y === 'object') return JSON.stringify(x) === JSON.stringify(y);
+  return false;
+}
+
+/** Top-k entries sorted by value (descending) with near-duplicate samples collapsed onto the highest one. */
+export function dedupTopk(entries) {
+  const sorted = [...(entries ?? [])].sort((a, b) => (b?.value ?? -Infinity) - (a?.value ?? -Infinity));
+  const out = [];
+  for (const e of sorted) if (!out.some((k) => sameSample(k.sample, e.sample))) out.push(e);
+  return out;
+}

@@ -13,7 +13,7 @@
 import { lineChart, heatmap, histogram, patternTile, cursorOverlay, prepCanvas, niceTicks, fmtTick,
   fmtNum, rampCss, STYLE } from './charts.js';
 import { toPoints, valueAt, histMatrix, unitIndex, roleBadge, sampleKind, recentAlerts, hasStats,
-  fmtShape, escapeHtml } from './series.js';
+  fmtShape, escapeHtml, dedupTopk } from './series.js';
 import { keyAction } from './timeline.js';
 import { alertName } from './hud.js';
 import { FULL_PAYLOAD_FRAMES, UNIT_ACT_FRAMES } from './store.js';
@@ -30,7 +30,7 @@ const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls)
 
 function section(title, cls = '') {
   const s = el('section', `ins-sec ${cls}`);
-  s.innerHTML = `<h3><span class="t">${title}</span><span class="ro"></span></h3>`;
+  s.innerHTML = `<h3><span class="t">${escapeHtml(title)}</span><span class="ro"></span></h3>`;
   return { root: s, ro: s.querySelector('.ro') };
 }
 
@@ -181,7 +181,7 @@ export class Inspector {
     this.$head.innerHTML = `
       <div class="h-top">
         <span class="kind ${KIND_CLASS[kind] ?? 'k-grey'}">${escapeHtml(kind.toUpperCase())}</span>
-        <span class="h-depth">DEPTH ${String(node.depth ?? 0).padStart(2, '0')}</span>
+        <span class="h-depth">DEPTH ${escapeHtml(String(node.depth ?? 0).padStart(2, '0'))}</span>
         <button class="close" type="button" title="close (Esc)">ESC&nbsp;✕</button>
       </div>
       <div class="h-id">${escapeHtml(node.id)}</div>
@@ -189,8 +189,8 @@ export class Inspector {
       <dl class="h-kv">
         <dt>IN</dt><dd>${escapeHtml(fmtShape(node.in_shape))}</dd>
         <dt>OUT</dt><dd>${escapeHtml(fmtShape(node.out_shape))}</dd>
-        <dt>PARAMS</dt><dd>${node.params ? fmtCount(node.params) : '0 <span class="dim">(parameter-free)</span>'}</dd>
-        <dt>${unitWord}</dt><dd>${sampled} <span class="dim">sampled /</span> ${node.n_units ?? '—'}</dd>
+        <dt>PARAMS</dt><dd>${node.params ? escapeHtml(fmtCount(node.params)) : '0 <span class="dim">(parameter-free)</span>'}</dd>
+        <dt>${unitWord}</dt><dd>${escapeHtml(sampled)} <span class="dim">sampled /</span> ${escapeHtml(node.n_units ?? '—')}</dd>
       </dl>`;
   }
 
@@ -207,11 +207,11 @@ export class Inspector {
         if (!b) { body.innerHTML = '<p class="msg">No role assigned yet — roles are computed from the recorded statistics as training runs.</p>'; return; }
         const heads = Array.isArray(r.heads) ? r.heads : [];
         body.innerHTML = `
-          <div class="role-line">${b.badge ? `<span class="badge ${b.badge === 'HYPOTHESIS' ? 'hyp' : 'meas'}">${b.badge}</span>` : ''}<span class="role-name">${escapeHtml(r.role)}</span></div>
+          <div class="role-line">${b.badge ? `<span class="badge ${b.badge === 'HYPOTHESIS' ? 'hyp' : 'meas'}">${escapeHtml(b.badge)}</span>` : ''}<span class="role-name">${escapeHtml(r.role)}</span></div>
           ${r.evidence ? `<p class="evidence"><span class="dim">EVIDENCE</span> ${escapeHtml(r.evidence)}</p>` : ''}
           ${b.note ? `<div class="role-line sub"><span class="badge hyp">HYPOTHESIS</span><span class="note">${escapeHtml(b.note)}</span></div>` : ''}
           ${heads.length ? `<table class="heads-roles"><tbody>${heads.map((h) => `
-            <tr data-head="${h.head}"><td class="hh">H${h.head}</td><td><span class="badge hyp sm">HYP</span></td><td>${escapeHtml(h.role)}<div class="dim ev">${escapeHtml(h.evidence ?? '')}</div></td></tr>`).join('')}</tbody></table>` : ''}`;
+            <tr data-head="${escapeHtml(h.head)}"><td class="hh">H${escapeHtml(h.head)}</td><td><span class="badge hyp sm">HYP</span></td><td>${escapeHtml(h.role)}<div class="dim ev">${escapeHtml(h.evidence ?? '')}</div></td></tr>`).join('')}</tbody></table>` : ''}`;
         body.querySelectorAll('tr[data-head]').forEach((tr) => tr.addEventListener('click', () => this.store.select(this.layer, Number(tr.dataset.head))));
       },
     });
@@ -237,7 +237,7 @@ export class Inspector {
         list.innerHTML = items.length ? items.map((a) => {
           const ev = Object.entries(a.evidence ?? {}).map(([kk, v]) => `${escapeHtml(kk)}=${escapeHtml(typeof v === 'number' ? fmtNum(v) : String(v))}`).join('  ');
           const active = a.step >= activeFrom;
-          return `<li class="${active ? 'active' : ''}" data-step="${a.step}"><div class="a-h"><span class="a-kind">${escapeHtml(alertName(a.kind))}</span><span class="a-step">STEP ${a.step}</span>${active ? '<span class="a-act">ACTIVE</span>' : ''}</div>
+          return `<li class="${active ? 'active' : ''}" data-step="${escapeHtml(a.step)}"><div class="a-h"><span class="a-kind">${escapeHtml(alertName(a.kind))}</span><span class="a-step">STEP ${escapeHtml(a.step)}</span>${active ? '<span class="a-act">ACTIVE</span>' : ''}</div>
             <div class="a-msg">${escapeHtml(a.message ?? '')}</div>${ev ? `<div class="a-ev">${ev}</div>` : ''}</li>`;
         }).join('') : '<li class="none">No alerts for this layer up to this step.</li>';
         list.querySelectorAll('li[data-step]').forEach((li) => li.addEventListener('click', () => {
@@ -388,7 +388,7 @@ export class Inspector {
           cells = maps.map((_, i) => {
             const fig = el('figure', 'tile');
             const cv = el('canvas');
-            fig.append(cv, el('figcaption', '', `ch ${sampled[i] ?? i}`));
+            fig.append(cv, el('figcaption', '', `ch ${escapeHtml(sampled[i] ?? i)}`));
             fig.addEventListener('click', () => this.store.select(id, sampled[i] ?? i));
             grid.append(fig);
             return cv;
@@ -566,7 +566,7 @@ export class Inspector {
     const host = el('div', 'unit-view');
     this.$unit = host;
     this.$unitHost.append(host);
-    const bar = el('div', 'unit-bar', `<span class="t">${name}</span><span class="dim">${idx >= 0 ? `sample #${idx}` : 'not sampled'}</span><button class="uclose" type="button" title="back to layer">✕</button>`);
+    const bar = el('div', 'unit-bar', `<span class="t">${escapeHtml(name)}</span><span class="dim">${idx >= 0 ? `sample #${escapeHtml(idx)}` : 'not sampled'}</span><button class="uclose" type="button" title="back to layer">✕</button>`);
     bar.querySelector('.uclose').addEventListener('click', () => s.select(id, null));
     host.append(bar);
 
@@ -616,15 +616,16 @@ export class Inspector {
       list.innerHTML = `<p class="msg"><b>NONE</b> — no samples recorded for this unit. Units with samples: ${escapeHtml(have)}${Object.keys(all).length > 12 ? ', …' : ''}.</p>`;
       return;
     }
-    const sorted = [...entries].sort((a, b) => (b.value ?? -Infinity) - (a.value ?? -Infinity));
-    ro.textContent = `TOP ${sorted.length} BY ACTIVATION`;
+    const sorted = dedupTopk(entries);               // overlapping windows of one input collapse to the best
+    const merged = entries.length - sorted.length;
+    ro.textContent = `TOP ${sorted.length} BY ACTIVATION${merged ? ` · ${merged} OVERLAPPING MERGED` : ''}`;
     const imgs = sorted.filter((e) => sampleKind(e.sample) === 'image');
     list.className = `topk ${imgs.length === sorted.length ? 'images' : 'texts'}`;
     list.innerHTML = '';
     sorted.forEach((e, i) => {
       const kind = sampleKind(e.sample);
       const item = el('div', `tk tk-${kind}`);
-      const meta = `<span class="rk">${i + 1}</span><span class="val">${fmtNum(e.value)}</span><span class="st">step ${e.step ?? '—'}</span>`;
+      const meta = `<span class="rk">${i + 1}</span><span class="val">${escapeHtml(fmtNum(e.value))}</span><span class="st">step ${escapeHtml(e.step ?? '—')}</span>`;
       if (kind === 'image') {
         item.innerHTML = `<canvas class="img"></canvas><div class="tk-meta">${meta}</div>`;
         patternTile(item.querySelector('canvas'), e.sample.image);

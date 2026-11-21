@@ -139,10 +139,30 @@ test('hello re-fetches a missing graph and refreshes roles/topk', async () => {
   assert.equal(graphs[0].nodes[0].id, 'a');
   assert.equal(roles.length, 1);
   assert.deepEqual(roles[0].roles, srv.roles);
-  srv.hello();                         // graph now known: not fetched again, roles refreshed again
+  srv.hello();                         // graph unchanged: re-fetched but not delivered again
   await tick(10);
   assert.equal(graphs.length, 1);
   assert.equal(roles.length, 2);
+  c.close();
+});
+
+test('reconnect re-fetches a known graph and delivers it only when it changed', async () => {
+  const srv = mockServer({ graph: { nodes: [{ id: 'a' }] } });
+  const { c, init, graphs } = await connected(srv);
+  assert.equal(init.graph.nodes[0].id, 'a');
+  srv.hello();
+  await tick(10);
+  assert.equal(graphs.length, 0, 'the graph from init() is not handed out twice');
+  srv.sources.at(-1).onerror();        // drop; meanwhile the session marks a layer unsupported
+  srv.graph = { nodes: [{ id: 'a', unsupported: true }] };
+  srv.publish(false);
+  await tick(30);
+  srv.hello();
+  await tick(20);
+  assert.equal(srv.requests.filter((u) => u.startsWith('/api/graph')).length, 3);
+  assert.equal(graphs.length, 1);
+  assert.equal(graphs[0].nodes[0].unsupported, true);
+  assert.equal(c.nFrames, srv.frames.length, 'gap fill still runs alongside');
   c.close();
 });
 
