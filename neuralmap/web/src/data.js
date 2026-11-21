@@ -127,7 +127,7 @@ export class DataClient {
    *   onFrame(frame)        one live frame from the stream
    *   onFrames(frames)      a batch recovered by a gap fill (falls back to onFrame per frame)
    *   onGraph(graph)        onRoles({roles, topk})
-   *   onStatus(state, info) state: 'connecting' | 'live' | 'reconnecting' | 'degraded' | 'idle'
+   *   onStatus(state, info) state: 'connecting' | 'live' | 'reconnecting' | 'degraded' | 'idle' | 'ended' (training finished)
    *                         'degraded' info: {reason: 'gap-fill', error, retryIn}
    * Returns { close() }.
    */
@@ -162,7 +162,7 @@ export class DataClient {
           if (this._closed) break;
           deliverBatch(missing);
           this.nFrames = Math.max(this.nFrames, from + missing.length);
-          if (failed) onStatus('live', { recovered: true });
+          if (failed) onStatus(ended ? 'ended' : 'live', { recovered: true });
           failed = false;
           if (!refill) break;
         } catch (err) {
@@ -205,6 +205,7 @@ export class DataClient {
       try { return JSON.parse(ev.data); } catch { return null; }
     };
 
+    let ended = false;
     const open = () => {
       if (this._closed) return;
       onStatus('connecting', {});
@@ -213,7 +214,8 @@ export class DataClient {
       es.addEventListener('hello', (ev) => {
         const hello = parse(ev) ?? {};
         delay = this.backoff.min;
-        onStatus('live', hello);
+        ended = hello.live === false;
+        onStatus(ended ? 'ended' : 'live', hello);
         if ((hello.frames ?? 0) > this.nFrames || filling) fillGap();
         refreshAux();
       });
@@ -221,6 +223,7 @@ export class DataClient {
         const g = parse(ev);
         if (g) deliverGraph(g);
       });
+      es.addEventListener('end', () => { ended = true; onStatus('ended', {}); });
       es.addEventListener('roles', (ev) => { const r = parse(ev); if (r) onRoles(r); });
       es.addEventListener('frame', (ev) => {
         const f = parse(ev);
@@ -233,6 +236,7 @@ export class DataClient {
         es.close();
         if (this._es === es) this._es = null;
         if (this._closed) return;
+        if (ended) { onStatus('ended', {}); return; }   // training is over: nothing more will arrive
         onStatus('reconnecting', { delay });
         this._timer = setTimeout(open, delay);
         delay = Math.min(delay * 2, this.backoff.max);

@@ -396,3 +396,14 @@ def test_meta_reports_not_live_after_close_keep_serving(tmp_path):
         assert meta()["live"] is False             # training is over: the atlas is now a replay
     finally:
         s.server.stop()
+
+def test_close_keep_serving_announces_end(tmp_path):
+    m = Net(); s = neuralmap.watch(m, every=1, run_dir=tmp_path / "end", serve=True, port=7590)
+    sent = []
+    orig = s.server.publish
+    s.server.publish = lambda ev, d: (sent.append(ev), orig(ev, d))
+    s.step(); s.close(keep_serving=True)
+    try:
+        assert "end" in sent and s.source.live is False
+    finally:
+        s.server.stop()

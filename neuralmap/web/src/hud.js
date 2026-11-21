@@ -8,7 +8,7 @@ import { lossPoints, envelope, recentAlerts, escapeHtml, throughput } from './se
 
 const ALERT_NAME = {
   dead: 'DEAD', saturated: 'SATURATED', vanishing_grad: 'VANISHING ∇', exploding_grad: 'EXPLODING ∇',
-  stalled: 'STALLED', loss_spike: 'LOSS SPIKE',
+  stalled: 'STALLED', loss_spike: 'LOSS SPIKE', nonfinite_loss: 'NON-FINITE LOSS',
 };
 export const alertName = (k) => ALERT_NAME[k] ?? String(k ?? 'ALERT').toUpperCase();
 
@@ -103,6 +103,7 @@ export class Hud {
     let mode, cls = '';
     if (this.link === 'reconnecting') { mode = 'RECONNECTING'; cls = 'warn'; }
     else if (this.link === 'connecting') { mode = 'CONNECTING'; cls = 'dim'; }
+    else if (s.live && this.link === 'ended') { mode = s.follow ? 'FINISHED' : 'FINISHED · PAUSED'; }
     else if (s.live) { mode = s.follow ? 'LIVE' : 'LIVE · PAUSED'; cls = s.follow ? 'live' : 'warn'; if (this.link === 'degraded') { mode = 'LIVE · RECOVERING'; cls = 'warn'; } }
     else { mode = this.playing ? 'REPLAY · PLAYING' : 'REPLAY'; }
     $.mode.textContent = mode;

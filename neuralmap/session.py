@@ -268,6 +268,8 @@ class Session:
                  ("closing recorder", self.recorder.close)]
         if self.source is not None:
             steps.append(("marking the run finished", self.source.finish))
+            if self.server is not None:  # open pages switch from LIVE to FINISHED without a reload
+                steps.append(("announcing the end of training", lambda: self.server.publish("end", {})))
         if self.server is not None and not keep_serving:
             steps.append(("stopping atlas server", self.server.stop))
         for what, fn in steps:

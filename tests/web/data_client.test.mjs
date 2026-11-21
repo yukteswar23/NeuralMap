@@ -205,3 +205,26 @@ test('held frames are capped; overflow is recovered by another fill pass', async
   assert.equal(c.nFrames, srv.frames.length);
   c.close();
 });
+
+test("an 'end' event marks training finished and stops reconnecting", async () => {
+  const srv = mockServer();
+  const { c, status } = await connected(srv);
+  srv.hello();
+  await tick();
+  srv.sources.at(-1).emit('end', {});
+  assert.equal(status.at(-1)[0], 'ended');
+  srv.sources.at(-1).onerror();        // server stopped after training
+  await tick(30);
+  assert.equal(srv.sources.length, 1);
+  assert.ok(!status.some(([s]) => s === 'reconnecting'));
+  c.close();
+});
+
+test('a hello with live=false reports ended', async () => {
+  const srv = mockServer();
+  const { c, status } = await connected(srv);
+  srv.sources.at(-1).emit('hello', { live: false, frames: srv.frames.length });
+  await tick();
+  assert.equal(status.at(-1)[0], 'ended');
+  c.close();
+});
