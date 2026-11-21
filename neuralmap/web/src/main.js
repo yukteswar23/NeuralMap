@@ -18,6 +18,7 @@ import { Inspector } from './inspector.js';
 import { applyTheme, initialTheme, nextTheme, themeEvents, tokens } from './theme.js';
 import { CensusStore } from './census.js';
 import { Atlas, mountAtlasPanel } from './atlas.js';
+import { mountAtlasInteractions, neuronRow } from './atlasui.js';
 
 const params = new URLSearchParams(location.search);
 const token = params.get('token');
@@ -109,7 +110,11 @@ async function main() {
     if (first) {
       atlas = new Atlas($('neurons'), census, tokens());
       mountAtlasPanel($('atlas-panel'), $('atlas-info'), atlas);
-      atlas.on('select', (d) => console.info('[neuralmap] neuron', d.neuron >= 0 ? `${d.layer}:${d.index}` : 'none'));
+      mountAtlasInteractions($('atlas-ui'), atlas, census, store, client);
+      atlas.on('select', (d) => {
+        store.selectNeuron(d.neuron >= 0 ? `${d.layer}:${d.index}` : null);
+        console.info('[neuralmap] neuron', d.neuron >= 0 ? `${d.layer}:${d.index}` : 'none');
+      });
       document.body.classList.add('has-census');
       setView(startView === 'arch' ? 'arch' : 'atlas');
     }
@@ -201,6 +206,11 @@ async function main() {
   store.addEventListener('graph', (e) => buildGraph(e.detail));
   store.addEventListener('select', (e) => {
     restyle();
+    if (atlas) {
+      const { layer, unit } = e.detail;
+      atlas.setLayerFilter(layer ? [layer] : null);
+      atlas.setSelected(layer && Number.isInteger(unit) && atlas.view ? neuronRow(atlas.view.frame, layer, unit) : -1);
+    }
     console.info('[neuralmap] select', e.detail.layer, e.detail.unit);
   });
   scene.onHover((h) => { hover = h; restyle(); });

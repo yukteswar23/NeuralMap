@@ -291,6 +291,39 @@ body.view-atlas #hud .enc, body.view-atlas #hud .legend { display: none; }
 
 #atlas-panel, #atlas-info { position: fixed; z-index: 2; display: none; }
 body.view-atlas #atlas-panel, body.view-atlas #atlas-info { display: block; }
+#atlas-ui { display: none; }
+body.view-atlas #atlas-ui { display: block; }
+.atlas-ui { position: fixed; z-index: 4; left: calc(50% - 215px); top: 58px; width: 430px; pointer-events: none; }
+.au-search, .au-tools { display: flex; justify-content: center; gap: 4px; pointer-events: auto; }
+.au-search input { width: 210px; padding: 5px 8px; color: var(--ink); background: color-mix(in srgb,var(--bg) 92%,transparent); border: 1px solid var(--grid); }
+.au-search.bad input { border-color: var(--alert); }
+.au-search button, .au-tools button, .au-tools select, .au-dock button { padding: 4px 8px; color: var(--ink); background: var(--bg); border: 1px solid var(--grid); }
+.au-tools { margin-top: 4px; }
+.au-tools select { max-width: 230px; }
+.au-bundle { display: none; pointer-events: auto; justify-content: center; align-items: center; gap: 6px; margin-top: 4px; font-size: 10px; color: var(--ink-2); }
+.au-bundle.on { display: flex; }
+.au-bundle input { width: 120px; accent-color: var(--accent); }
+.au-hover { position: fixed; display: none; min-width: 240px; padding: 7px 9px; background: var(--bg); border: 1px solid var(--grid); border-left: 2px solid var(--accent); box-shadow: 0 2px 8px color-mix(in srgb,var(--ink) 16%,transparent); }
+.au-hover.on { display: grid; gap: 2px; }
+.au-hover span, .au-hover small { color: var(--ink-2); font-size: 11px; }
+.au-dock { position: fixed; pointer-events: auto; display: none; right: 18px; top: 168px; bottom: calc(var(--tl-h) + 72px); width: 285px; overflow: auto; padding: 12px; background: color-mix(in srgb,var(--bg) 94%,transparent); border: 1px solid var(--grid); box-shadow: 0 3px 16px color-mix(in srgb,var(--ink) 12%,transparent); }
+.au-dock.on { display: block; }
+.au-dock h2 { margin: 0 24px 2px 0; font-size: 15px; }
+.au-dock h3 { margin: 12px 0 4px; font-size: 12px; }
+.au-dock h3 small { font-weight: 400; color: var(--ink-2); }
+.au-dock p { margin: 3px 0; color: var(--ink-2); font-size: 11px; overflow-wrap: anywhere; }
+.au-close { position: absolute; right: 8px; top: 8px; }
+.au-spark { width: 100%; height: 52px; border: 1px solid var(--grid); margin: 7px 0; }
+.au-spark path { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.au-dock dl { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; font-size: 11px; }
+.au-dock dt { color: var(--ink-2); } .au-dock dd { margin: 0; font-family: var(--math); }
+.au-edges { list-style: none; padding: 0; margin: 0; font-size: 10px; }
+.au-edges li { display: flex; justify-content: space-between; gap: 5px; border-top: 1px solid var(--grid); padding: 3px 0; }
+.au-wiring { width: 100%; height: 145px; border: 1px solid var(--grid); }
+.au-wiring line { stroke: var(--ink-2); stroke-opacity: .48; stroke-width: 1; }
+.au-wiring circle { fill: var(--accent); stroke: var(--bg); stroke-width: 1.5; }
+.au-empty { color: var(--ink-2); font-size: 11px; padding: 8px 0; }
+@media (prefers-reduced-motion: reduce) { .atlas-tip, .au-hover, .au-dock { transition: none !important; } }
 .atlas-panel { top: 18px; right: 22px; width: 236px; }
 .atlas-panel .ap-sec { margin: 12px 0 5px; font-size: 11px; font-weight: 600; color: var(--ink-2); letter-spacing: 0.02em; }
 .atlas-panel .ap-sec:first-child { margin-top: 0; }

@@ -279,6 +279,12 @@ export class Atlas {
     // --- box ----------------------------------------------------------------------------------
     this.box = new THREE.Group();
     this.scene.add(this.box);
+    this.bundles = new THREE.Group();
+    this.scene.add(this.bundles);
+    this._bundleData = [];
+    this._bundleThreshold = 0;
+    this.trail = new THREE.Group();
+    this.scene.add(this.trail);
     this.bounds = null;            // {min: [x, y, z], max, ticks: [[...], ...], step: [...]}
     this._planes = [];
 
@@ -394,10 +400,23 @@ export class Atlas {
   }
 
   select(i) {
-    this.selected = i;
-    this._updateMarks();
+    this.setSelected(i);
     const d = this.neuron(i);
     this._emit('select', { ...(d ?? { neuron: -1 }), x: this._pointer.x, y: this._pointer.y });
+  }
+
+  /** Update the selected marker without emitting a user-selection event. */
+  setSelected(i) {
+    this.selected = Number.isInteger(i) && i >= 0 && i < this._n ? i : -1;
+    this._updateMarks();
+    this._updateTrail();
+  }
+
+  /** Draw aggregate cluster-to-cluster edge-score bundles above a fractional threshold. */
+  setBundles(bundles = [], threshold = 0) {
+    this._bundleData = bundles;
+    this._bundleThreshold = Math.max(0, Math.min(1, threshold));
+    this._updateBundles();
   }
 
   /** Re-frame the camera on the whole box (keeps the viewing direction). */
@@ -488,6 +507,8 @@ export class Atlas {
     this._ro.disconnect();
     this.controls.dispose();
     for (const m of [this.pointMat, this.pickMat, this.splatMat, this.quadMat, this.markMat]) m.dispose();
+    for (const o of [...this.bundles.children]) { o.geometry.dispose(); o.material.dispose(); }
+    for (const o of [...this.trail.children]) { o.geometry.dispose(); o.material.dispose(); }
     this.geometry.dispose(); this.markGeom.dispose();
     this.pickTarget.dispose(); this.densityTarget.dispose();
     this.overlay.remove(); this.tip.remove();
@@ -535,7 +556,9 @@ export class Atlas {
       this._centroidsK = null;
     }
     this._centroidsAt = null;
+    this._updateBundles();
     this._updateMarks();
+    this._updateTrail();
     this._dirty = this._overlayDirty = true;
     this._emit('view', this.info());
   }
@@ -871,6 +894,43 @@ export class Atlas {
       .sort((a, b) => b.n - a.n);
     this._centroidsAt = this.view;
     return this._centroidData;
+  }
+
+  _updateBundles() {
+    for (const o of [...this.bundles.children]) { o.geometry.dispose(); o.material.dispose(); this.bundles.remove(o); }
+    if (!this.view || !this._bundleData.length) return;
+    const centres = new Map(this._centroids().map((c) => [c.id, c]));
+    const max = Math.max(...this._bundleData.map((b) => b.sum), 0);
+    const cut = max * this._bundleThreshold, positions = [];
+    for (const b of this._bundleData.filter((x) => x.sum >= cut && x.sourceLayer !== x.targetLayer).slice(0, 120)) {
+      const a = centres.get(b.sourceLayer), c = centres.get(b.targetLayer);
+      if (a && c) positions.push(a.x, a.y, a.z, c.x, c.y, c.z);
+    }
+    if (!positions.length) return;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    const m = new THREE.LineBasicMaterial({ color: this.theme.accent, transparent: true, opacity: 0.42, depthWrite: false });
+    const lines = new THREE.LineSegments(g, m); lines.renderOrder = 3;
+    this.bundles.add(lines); this._dirty = true;
+  }
+
+  _updateTrail() {
+    for (const o of [...this.trail.children]) { o.geometry.dispose(); o.material.dispose(); this.trail.remove(o); }
+    const chosen = this.neuron(this.selected);
+    if (!chosen || this.store.frames.size < 2) return;
+    const key = this.mode === 'raw' ? 'pos_raw' : 'pos', positions = [];
+    for (const entry of this.store.entries) {
+      const f = this.store.frames.get(entry.k); if (!f) continue;
+      const li = (f.meta?.layers ?? []).findIndex((l) => l.id === chosen.layer); if (li < 0) continue;
+      let row = -1, off = f.meta.layers[li].offset;
+      if (Number.isInteger(off) && f.layer[off + chosen.index] === li && f.index[off + chosen.index] === chosen.index) row = off + chosen.index;
+      else for (let i = 0; i < f.n; i++) if (f.layer[i] === li && f.index[i] === chosen.index) { row = i; break; }
+      if (row >= 0) positions.push(f[key][3 * row], f[key][3 * row + 1], f[key][3 * row + 2]);
+    }
+    if (positions.length < 6) return;
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    const line = new THREE.Line(g, new THREE.LineBasicMaterial({ color: this.theme.accent, transparent: true, opacity: .8, depthTest: false }));
+    line.renderOrder = 9; this.trail.add(line); this._dirty = true;
   }
 
   /** Cluster ids + the first descriptor clause at the centroids, largest clusters first, non-overlapping. */

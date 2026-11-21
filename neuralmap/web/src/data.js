@@ -56,6 +56,13 @@ export class DataClient {
 
   get isStatic() { return this.runPath !== null; }
 
+  async neuronAction(action, neuron) {
+    if (this.isStatic || !this.live) throw new Error('live action unavailable');
+    const res = await fetch(this.url(`/api/${action}?neuron=${encodeURIComponent(neuron)}`), { cache: 'no-store' });
+    if (!res.ok) throw new HttpError(res.url, res.status);
+    return res.json();
+  }
+
   /** Census transport for this run (API: /api/census*, static: <run>/census/*). */
   censusSource() {
     return censusSource({ base: this.base, token: this.isStatic ? null : this.token, runPath: this.runPath });
