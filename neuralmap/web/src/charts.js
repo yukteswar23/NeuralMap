@@ -1,26 +1,138 @@
-// Scientific 2D charts on <canvas>: thin axes, 3-6 "nice" ticks, axis titles with units, faint horizontal
-// gridlines only, devicePixelRatio-aware and pixel-snapped. Every chart draws once per call (no animation
-// loop) and returns a mapping {plot, x(v), y(v)} so a cheap overlay (cursor line) can be drawn on top
-// without redrawing the data. The pure helpers (ticks, formatting, ramp) are exported for node tests.
+// Scientific 2D charts on <canvas>, MATLAB-style: box on, inward ticks mirrored on all four sides, light
+// grid in both directions, 3-6 "nice" ticks, tick and axis labels typeset in Computer Modern (KaTeX fonts)
+// with inline maths ($...$, see parseMath). devicePixelRatio-aware and pixel-snapped. Every chart draws
+// once per call (no animation loop) and returns a mapping {plot, x(v), y(v)} so a cheap overlay (cursor
+// line) can be drawn on top without redrawing the data. Colours follow the active theme (theme.js);
+// continuous values use viridis. The pure helpers (ticks, formatting, ramp, parseMath) are node-tested.
 
 import { decodeB64Into } from './b64.js';
+import { onTheme, viridis, withAlpha, UI_FONT, MATH_FONT, MATH_ITALIC_FONT } from './theme.js';
 
-const FONT = '"JetBrains Mono", "SFMono-Regular", Consolas, monospace';
-
+/** Chart style; colours are re-derived from the theme tokens on every theme change. */
 export const STYLE = {
-  font: `10px ${FONT}`,
-  small: `9px ${FONT}`,
-  tick: '#8a8f9c',            // tick labels
-  title: '#aeb4c4',           // axis titles
-  axis: 'rgba(242,242,242,0.42)',
-  grid: 'rgba(242,242,242,0.07)',
-  empty: '#5d6270',
-  cursor: '#f4e409',
-  band: 'rgba(31,59,255,0.16)',
-  bandEdge: 'rgba(110,130,255,0.55)',
-  bandText: '#7d8fff',
-  margin: { l: 52, r: 12, t: 10, b: 32 },
+  font: `11px ${MATH_FONT}`,          // tick labels (Computer Modern)
+  small: `11px ${UI_FONT}`,           // legends, notes (UI type)
+  titlePx: 12,                        // axis titles (maths-capable)
+  margin: { l: 50, r: 12, t: 10, b: 34 },
 };
+onTheme((t) => Object.assign(STYLE, {
+  bg: t.bg,
+  tick: t.ink,                        // MATLAB: tick labels in the axis colour
+  title: t.ink,
+  axis: t.ink,
+  grid: t.grid,
+  empty: t.ink2,
+  cursor: t.accent,
+  band: withAlpha(t.accent, 0.10),
+  bandEdge: withAlpha(t.accent, 0.55),
+  bandText: t.accent,
+  series: t.categorical,
+  ink: t.ink,
+  ink2: t.ink2,
+  dead: t.dead,
+  alert: t.alert,
+  hatch: t.grid,
+}));
+
+// ------------------------------------------------------------------------------------------------
+// inline maths for canvas labels: 'text $maths$ text'
+// ------------------------------------------------------------------------------------------------
+
+const MACROS = {
+  '|': '‖', Vert: '‖', nabla: '∇', langle: '⟨', rangle: '⟩', Delta: 'Δ', Sigma: 'Σ', cdot: '·', times: '×',
+  le: '≤', ge: '≥', in: '∈', infty: '∞', partial: '∂', log: 'log', exp: 'exp', ',': ' ',
+  mu: 'μ', sigma: 'σ', rho: 'ρ', alpha: 'α', beta: 'β', eta: 'η', lambda: 'λ', theta: 'θ',
+};
+const ITALIC_MACROS = new Set(['mu', 'sigma', 'rho', 'alpha', 'beta', 'eta', 'lambda', 'theta']);
+
+function mathRuns(src, shift, out) {
+  let i = 0;
+  const push = (t, f, s = shift) => out.push({ t, f, s });
+  const group = () => {                         // argument of _ / ^ : {...} | \cmd | one char
+    if (src[i] === '{') {
+      let depth = 1, j = i + 1;
+      while (j < src.length && depth) { if (src[j] === '{') depth++; else if (src[j] === '}') depth--; j++; }
+      const g = src.slice(i + 1, j - 1);
+      i = j;
+      return g;
+    }
+    if (src[i] === '\\') {
+      let j = i + 1;
+      if (/[A-Za-z]/.test(src[j] ?? '')) while (/[A-Za-z]/.test(src[j] ?? '')) j++; else j++;
+      const g = src.slice(i, j);
+      i = j;
+      return g;
+    }
+    return src[i++] ?? '';
+  };
+  while (i < src.length) {
+    const c = src[i];
+    if (c === '\\') {
+      let j = i + 1;
+      if (/[A-Za-z]/.test(src[j] ?? '')) while (/[A-Za-z]/.test(src[j] ?? '')) j++; else j++;
+      const name = src.slice(i + 1, j);
+      i = j;
+      if (name === 'text') { push(group(), 'main'); continue; }
+      push(MACROS[name] ?? name, ITALIC_MACROS.has(name) ? 'math' : 'main');
+    } else if (c === '_' || c === '^') {
+      i++;
+      mathRuns(group(), c === '_' ? -1 : 1, out);
+    } else if (c === ' ') {
+      i++;
+    } else if (/[A-Za-z]/.test(c)) {
+      push(c, 'math'); i++;
+    } else {
+      push(c === '-' ? '−' : c, 'main'); i++;
+    }
+  }
+  return out;
+}
+
+/**
+ * Parse a label with inline TeX-like maths into styled runs [{t, f: 'main'|'math', s: -1|0|1}] (f: upright
+ * Computer Modern or maths italic; s: subscript / baseline / superscript). Text outside $...$ is upright;
+ * a hyphen before a digit becomes a true minus sign. Adjacent runs with the same style are merged.
+ */
+export function parseMath(str) {
+  const raw = [];
+  String(str ?? '').split('$').forEach((seg, k) => {
+    if (!seg) return;
+    if (k % 2 === 0) raw.push({ t: seg.replace(/(^|[\s(])-(?=\d)/g, '$1−'), f: 'main', s: 0 });
+    else mathRuns(seg, 0, raw);
+  });
+  const out = [];
+  for (const r of raw) {
+    const last = out[out.length - 1];
+    if (last && last.f === r.f && last.s === r.s) last.t += r.t; else out.push({ ...r });
+  }
+  return out;
+}
+
+const runFont = (r, px) => `${r.f === 'math' ? 'italic ' : ''}${r.s ? Math.round(px * 0.72) : px}px ${r.f === 'math' ? MATH_ITALIC_FONT : MATH_FONT}`;
+
+/** Width (CSS px) of a parsed label at size px. */
+export function measureMath(ctx, str, px) {
+  let w = 0;
+  for (const r of parseMath(str)) { ctx.font = runFont(r, px); w += ctx.measureText(r.t).width; }
+  return w;
+}
+
+/** Draw a label with inline maths; align 'left' | 'center' | 'right' about x; y on the current baseline mode. */
+export function drawMath(ctx, str, x, y, { px = STYLE.titlePx, align = 'left', color = STYLE.title } = {}) {
+  const runs = parseMath(str);
+  const w = measureMath(ctx, str, px);
+  let cx = align === 'center' ? x - w / 2 : align === 'right' ? x - w : x;
+  const saved = ctx.textAlign;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = color;
+  for (const r of runs) {
+    ctx.font = runFont(r, px);
+    ctx.fillText(r.t, cx, y + (r.s < 0 ? px * 0.26 : r.s > 0 ? -px * 0.38 : 0));
+    cx += ctx.measureText(r.t).width;
+  }
+  ctx.textAlign = saved;
+  return w;
+}
 
 // ------------------------------------------------------------------------------------------------
 // pure helpers
@@ -135,6 +247,9 @@ export function seriesExtent(series, logY = false) {
 const SUP = { '-': '⁻', 0: '⁰', 1: '¹', 2: '²', 3: '³', 4: '⁴', 5: '⁵', 6: '⁶', 7: '⁷', 8: '⁸', 9: '⁹' };
 export const superscript = (n) => String(n).split('').map((c) => SUP[c] ?? c).join('');
 
+/** 10^e as a typeset axis label: '$10^{-4}$' (1 and 10 plain). */
+export const fmtPow10Tex = (e) => (e === 0 ? '1' : e === 1 ? '10' : `$10^{${e}}$`);
+
 /** 10^e as a label: 1, 10, 10², 10⁻⁴ ... */
 export function fmtPow10(e) {
   if (e === 0) return '1';
@@ -168,28 +283,12 @@ export function fmtNum(v, digits = 3) {
   return String(Number(v.toPrecision(digits)));
 }
 
-// Luminance-monotone blue -> yellow ramp shared by heatmaps, thumbnails and colourbars. It extends the
-// 3D unit ramp (deep blue -> palette blue -> ice -> yellow) down to near-black so empty cells recede.
-const RAMP_STOPS = [
-  [0.00, [6, 8, 22]],
-  [0.18, [18, 29, 111]],
-  [0.45, [31, 59, 255]],
-  [0.78, [173, 200, 255]],
-  [1.00, [244, 228, 9]],
-];
-export function rampRGB(t) {
-  if (!Number.isFinite(t)) t = 0;
-  t = t < 0 ? 0 : t > 1 ? 1 : t;
-  let i = 0;
-  while (i < RAMP_STOPS.length - 2 && t > RAMP_STOPS[i + 1][0]) i++;
-  const [t0, c0] = RAMP_STOPS[i], [t1, c1] = RAMP_STOPS[i + 1];
-  const f = (t - t0) / (t1 - t0);
-  return [0, 1, 2].map((k) => Math.round(c0[k] + (c1[k] - c0[k]) * f));
-}
+// Continuous colour map shared by heatmaps, thumbnails, unit bars and colourbars: viridis (theme.js),
+// identical in both themes and luminance-monotone, so brightness alone orders the values.
+export const rampRGB = (t) => viridis(t);
 const LUT = new Uint8ClampedArray(256 * 3);
 for (let i = 0; i < 256; i++) LUT.set(rampRGB(i / 255), i * 3);
 export const rampCss = (t) => `rgb(${rampRGB(t).join(',')})`;
-export const RAMP_GRADIENT = `linear-gradient(90deg, ${RAMP_STOPS.map(([t, c]) => `rgb(${c.join(',')}) ${t * 100}%`).join(', ')})`;
 
 // ------------------------------------------------------------------------------------------------
 // canvas plumbing
@@ -231,66 +330,96 @@ function plotRect(w, h, m) {
   return { x: m.l, y: m.t, w: Math.max(10, w - m.l - m.r), h: Math.max(10, h - m.t - m.b) };
 }
 
-/** Axes: faint y gridlines, left + bottom hairlines, outward ticks, tick labels and axis titles. */
-function drawAxes(ctx, dpr, plot, { xt, yt, x, y, xLabel, yLabel, yFmt, xFmt }) {
+/** Tick label: maths labels ($...$) are typeset, plain numbers get a true minus sign. */
+function tickLabel(ctx, s, x, y, align) {
+  if (s.includes('$')) return drawMath(ctx, s, x, y, { px: 11, align, color: STYLE.tick });
+  ctx.textAlign = align;
+  ctx.fillText(s.replace(/^-/, '−'), x, y);
+  return ctx.measureText(s).width;
+}
+const tickWidth = (ctx, s) => (s.includes('$') ? measureMath(ctx, s, 11) : ctx.measureText(s).width);
+
+/** MATLAB axes: light grid (x and y), box on, inward ticks mirrored on all sides, tick labels and axis
+ *  titles in Computer Modern. Draws the grid first so data can sit between grid and box (call with
+ *  `layer: 'grid'` then `layer: 'box'`), or both at once (default). */
+function drawAxes(ctx, dpr, plot, { xt, yt, x, y, xLabel, yLabel, yFmt, xFmt, layer = 'all' }) {
   const S = snapper(dpr);
   const lw = Math.max(1, Math.round(dpr)) / dpr;
   ctx.lineWidth = lw;
   const x0 = plot.x, x1 = plot.x + plot.w, y0 = plot.y, y1 = plot.y + plot.h;
-  // gridlines (y only)
-  ctx.strokeStyle = STYLE.grid;
-  ctx.beginPath();
-  for (const v of yt ?? []) {
-    const py = S(y(v));
-    if (py < y0 - 0.5 || py > y1 + 0.5 || Math.abs(py - S(y1)) < 0.5) continue;
-    ctx.moveTo(x0, py); ctx.lineTo(x1, py);
+  const inX = (px) => px >= x0 - 0.5 && px <= x1 + 0.5;
+  const inY = (py) => py >= y0 - 0.5 && py <= y1 + 0.5;
+  if (layer !== 'box') {
+    ctx.strokeStyle = STYLE.grid;
+    ctx.beginPath();
+    for (const v of yt ?? []) {
+      const py = S(y(v));
+      if (!inY(py) || Math.abs(py - S(y1)) < 1 || Math.abs(py - S(y0)) < 1) continue;
+      ctx.moveTo(x0, py); ctx.lineTo(x1, py);
+    }
+    for (const v of xt ?? []) {
+      const px = S(x(v));
+      if (!inX(px) || Math.abs(px - S(x0)) < 1 || Math.abs(px - S(x1)) < 1) continue;
+      ctx.moveTo(px, y0); ctx.lineTo(px, y1);
+    }
+    ctx.stroke();
+    if (layer === 'grid') return;
   }
-  ctx.stroke();
-  // axis lines + ticks
+  // box + inward ticks (bottom/left mirrored top/right)
+  const T = 4;
   ctx.strokeStyle = STYLE.axis;
   ctx.beginPath();
-  ctx.moveTo(S(x0), y0); ctx.lineTo(S(x0), S(y1)); ctx.lineTo(x1, S(y1));
-  for (const v of yt ?? []) { const py = S(y(v)); if (py >= y0 - 0.5 && py <= y1 + 0.5) { ctx.moveTo(S(x0) - 3, py); ctx.lineTo(S(x0), py); } }
-  for (const v of xt ?? []) { const px = S(x(v)); if (px >= x0 - 0.5 && px <= x1 + 0.5) { ctx.moveTo(px, S(y1)); ctx.lineTo(px, S(y1) + 3); } }
+  ctx.rect(S(x0), S(y0), S(x1) - S(x0), S(y1) - S(y0));
+  for (const v of yt ?? []) {
+    const py = S(y(v));
+    if (!inY(py)) continue;
+    ctx.moveTo(S(x0), py); ctx.lineTo(S(x0) + T, py);
+    ctx.moveTo(S(x1), py); ctx.lineTo(S(x1) - T, py);
+  }
+  for (const v of xt ?? []) {
+    const px = S(x(v));
+    if (!inX(px)) continue;
+    ctx.moveTo(px, S(y1)); ctx.lineTo(px, S(y1) - T);
+    ctx.moveTo(px, S(y0)); ctx.lineTo(px, S(y0) + T);
+  }
   ctx.stroke();
-  // labels
+  // tick labels
   ctx.fillStyle = STYLE.tick;
   ctx.font = STYLE.font;
-  ctx.textAlign = 'right';
   ctx.textBaseline = 'middle';
-  for (const v of yt ?? []) { const py = y(v); if (py >= y0 - 0.5 && py <= y1 + 0.5) ctx.fillText(yFmt(v), x0 - 5, py); }
-  ctx.textAlign = 'center';
+  for (const v of yt ?? []) { const py = y(v); if (inY(py)) { ctx.font = STYLE.font; ctx.fillStyle = STYLE.tick; tickLabel(ctx, yFmt(v), x0 - 5, py, 'right'); } }
   ctx.textBaseline = 'top';
   let lastRight = -Infinity;
   const xs = xt ?? [];
   xs.forEach((v, i) => {
     const px = x(v);
-    if (px < x0 - 0.5 || px > x1 + 0.5) return;
+    if (!inX(px)) return;
     const s = xFmt(v);
-    const tw = ctx.measureText(s).width;
+    ctx.font = STYLE.font;
+    ctx.fillStyle = STYLE.tick;
+    const tw = tickWidth(ctx, s);
     // the last label may hang past the plot into the right margin, but never past the canvas edge
     const ax = i === xs.length - 1 ? Math.min(px, (ctx.canvas.clientWidth || x1 + 12) - 1 - tw / 2) : px;
     if (ax - tw / 2 < lastRight + 6) return;                  // never overlap labels
-    ctx.fillText(s, ax, y1 + 5);
+    tickLabel(ctx, s, ax, y1 + 5, 'center');
     lastRight = ax + tw / 2;
   });
   // titles
-  ctx.fillStyle = STYLE.title;
-  if (xLabel) { ctx.textAlign = 'center'; ctx.textBaseline = 'bottom'; ctx.fillText(xLabel, x0 + plot.w / 2, (ctx.canvas.clientHeight || y1 + 30) - 2); }
+  ctx.textBaseline = 'alphabetic';
+  if (xLabel) drawMath(ctx, xLabel, x0 + plot.w / 2, (ctx.canvas.clientHeight || y1 + 30) - 4, { align: 'center' });
   if (yLabel) {
     ctx.save();
-    ctx.translate(10, y0 + plot.h / 2);
+    ctx.translate(13, y0 + plot.h / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(yLabel, 0, 0);
+    drawMath(ctx, yLabel, 0, 0, { align: 'center' });
     ctx.restore();
   }
+  ctx.font = STYLE.font;
 }
 
 function drawEmpty(ctx, plot, message) {
   ctx.fillStyle = STYLE.empty;
-  ctx.font = STYLE.font;
+  ctx.font = STYLE.small;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(message, plot.x + plot.w / 2, plot.y + plot.h / 2);
@@ -347,7 +476,7 @@ export function lineChart(canvas, series, {
     y = (v) => (v > 0 ? ly(v) : isNum(v) ? yFloor : NaN);
     yt = n ? lt.ticks : [];                           // all-zero data: decades would be invented, show none
     const ex = new Map(lt.ticks.map((t, i) => [t, lt.exps[i]]));
-    yFmt = (v) => fmtPow10(ex.get(v));
+    yFmt = (v) => fmtPow10Tex(ex.get(v));
   } else {
     let t;
     if (yDomain) t = ticksWithin(yDomain[0], yDomain[1], 5);
@@ -361,6 +490,8 @@ export function lineChart(canvas, series, {
     yFmt = (v) => fmtTick(v, t.step);
   }
 
+  const axes = { xt: xt?.ticks, yt, x, y, xLabel, yLabel, yFmt, xFmt: (v) => fmtTick(v, xt?.step ?? 1) };
+  drawAxes(ctx, dpr, plot, { ...axes, layer: 'grid' });
   if (band) {
     const top = Math.max(plot.y, y(band[1])), bot = Math.min(plot.y + plot.h, y(band[0]));
     if (bot > top) {
@@ -382,8 +513,6 @@ export function lineChart(canvas, series, {
     }
   }
 
-  drawAxes(ctx, dpr, plot, { xt: xt?.ticks, yt, x, y, xLabel, yLabel, yFmt, xFmt: (v) => fmtTick(v, xt?.step ?? 1) });
-
   ctx.save();
   ctx.beginPath();
   ctx.rect(plot.x, plot.y - 1, plot.w + 1, plot.h + 2);
@@ -391,8 +520,8 @@ export function lineChart(canvas, series, {
   ctx.lineJoin = 'round';
   for (const s of series ?? []) {
     const pts = s.points ?? [];
-    ctx.strokeStyle = s.color ?? '#f2f2f2';
-    ctx.fillStyle = s.color ?? '#f2f2f2';
+    ctx.strokeStyle = s.color ?? STYLE.series[0];
+    ctx.fillStyle = s.color ?? STYLE.series[0];
     ctx.lineWidth = s.width ?? 1.25;
     ctx.beginPath();
     let pen = false;
@@ -421,6 +550,7 @@ export function lineChart(canvas, series, {
     }
   }
   ctx.restore();
+  drawAxes(ctx, dpr, plot, { ...axes, layer: 'box' });
 
   if (floor) {
     // key: the same hollow triangle as the floor markers, then the explanation
@@ -513,7 +643,7 @@ export function heatmap(canvas, matrix, {
     }
   }
   ctx.restore();
-  drawAxes(ctx, dpr, plot, { xt: xt?.ticks, yt: yt?.ticks, x, y, xLabel, yLabel,
+  drawAxes(ctx, dpr, plot, { xt: xt?.ticks, yt: yt?.ticks, x, y, xLabel, yLabel, layer: 'box',
     xFmt: (v) => fmtTick(v, xt?.step ?? 1), yFmt: (v) => fmtTick(v, yt?.step ?? 1) });
 
   // colourbar
@@ -530,22 +660,21 @@ export function heatmap(canvas, matrix, {
   const ct = ticksWithin(vmin, hi, 3);
   const cy = scaleLinear(vmin, hi, cb.y + cb.h, cb.y);
   ctx.fillStyle = STYLE.tick;
-  ctx.textAlign = 'left';
+  ctx.font = STYLE.font;
   ctx.textBaseline = 'middle';
   ctx.beginPath();
   for (const v of ct?.ticks ?? []) {
     const py = S(cy(v));
-    ctx.moveTo(cb.x + cb.w, py); ctx.lineTo(cb.x + cb.w + 3, py);
-    ctx.fillText(fmtTick(v, ct.step), cb.x + cb.w + 5, cy(v));
+    ctx.moveTo(cb.x + cb.w, py); ctx.lineTo(cb.x + cb.w - 2, py);
+    tickLabel(ctx, fmtTick(v, ct.step), cb.x + cb.w + 4, cy(v), 'left');
   }
   ctx.stroke();
   if (colorbarLabel) {
     ctx.save();
-    ctx.fillStyle = STYLE.title;
-    ctx.translate(w - 6, cb.y + cb.h / 2);
+    ctx.translate(w - 5, cb.y + cb.h / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.fillText(colorbarLabel, 0, 0);
+    ctx.textBaseline = 'alphabetic';
+    drawMath(ctx, colorbarLabel, 0, 0, { align: 'center' });
     ctx.restore();
   }
   return { ok: true, plot, x, y, dpr };
@@ -569,8 +698,9 @@ export function histogram(canvas, counts, edges, { xLabel = '', yLabel = '', emp
   for (const c of counts) if (isNum(c) && c > cmax) cmax = c;
   const yt = niceTicks(0, cmax, 4);
   const y = scaleLinear(0, yt.hi, plot.y + plot.h, plot.y);
-  drawAxes(ctx, dpr, plot, { xt: xt.ticks, yt: yt.ticks, x, y, xLabel, yLabel,
-    xFmt: (v) => fmtTick(v, xt.step), yFmt: (v) => fmtTick(v, yt.step) });
+  const axes = { xt: xt.ticks, yt: yt.ticks, x, y, xLabel, yLabel,
+    xFmt: (v) => fmtTick(v, xt.step), yFmt: (v) => fmtTick(v, yt.step) };
+  drawAxes(ctx, dpr, plot, { ...axes, layer: 'grid' });
   // filled step outline
   ctx.beginPath();
   ctx.moveTo(x(edges[0]), y(0));
@@ -581,20 +711,21 @@ export function histogram(canvas, counts, edges, { xLabel = '', yLabel = '', emp
   });
   ctx.lineTo(x(edges[edges.length - 1]), y(0));
   ctx.closePath();
-  ctx.fillStyle = 'rgba(31,59,255,0.38)';
+  ctx.fillStyle = withAlpha(STYLE.series[0], 0.35);
   ctx.fill();
-  ctx.strokeStyle = '#8c9bff';
+  ctx.strokeStyle = STYLE.series[0];
   ctx.lineWidth = 1;
   ctx.stroke();
   if (xlo < 0 && xhi > 0) {
     const S = snapper(dpr);
-    ctx.strokeStyle = 'rgba(242,242,242,0.35)';
+    ctx.strokeStyle = STYLE.ink2;
     ctx.setLineDash([2, 3]);
     ctx.beginPath();
     ctx.moveTo(S(x(0)), plot.y); ctx.lineTo(S(x(0)), plot.y + plot.h);
     ctx.stroke();
     ctx.setLineDash([]);
   }
+  drawAxes(ctx, dpr, plot, { ...axes, layer: 'box' });
   return { ok: true, plot, x, y, dpr };
 }
 
@@ -607,9 +738,9 @@ export function patternTile(canvas, b64) {
   const ctx = canvas.getContext('2d');
   const n = typeof b64 === 'string' ? decodeB64Into(b64, TILE) : 0;
   if (n !== 256) {
-    ctx.fillStyle = '#07090f';
+    ctx.fillStyle = STYLE.bg;
     ctx.fillRect(0, 0, 16, 16);
-    ctx.fillStyle = '#1b1f2a';
+    ctx.fillStyle = STYLE.hatch;
     for (let i = -16; i < 16; i += 4) for (let k = 0; k < 16; k++) if (k + i >= 0 && k + i < 16) ctx.fillRect(k + i, k, 1, 1);
     return false;
   }
@@ -644,9 +775,22 @@ export function cursorOverlay(canvas, map, xv, dots = []) {
     if (!isNum(d.y) || !map.y) continue;
     const py = map.y(d.y);
     if (!isNum(py)) continue;
-    ctx.fillStyle = '#000';
+    ctx.fillStyle = STYLE.bg;
     ctx.beginPath(); ctx.arc(px, py, 3.2, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = d.color ?? STYLE.cursor;
+    ctx.fillStyle = d.color ?? STYLE.ink;
     ctx.beginPath(); ctx.arc(px, py, 2.2, 0, Math.PI * 2); ctx.fill();
   }
+}
+
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+/** HTML for a label with inline maths ('text $maths$ text'): maths typeset by the vendored KaTeX when it is
+ *  loaded (window.katex), otherwise shown as escaped source. Text is always escaped. */
+export function texHtml(label) {
+  const k = globalThis.katex;
+  return String(label ?? '').split('$').map((seg, i) => {
+    if (i % 2 === 0 || !seg) return esc(seg);
+    if (!k?.renderToString) return esc(seg);
+    try { return k.renderToString(seg, { throwOnError: false, output: 'html' }); } catch { return esc(seg); }
+  }).join('');
 }

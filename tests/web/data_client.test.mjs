@@ -228,3 +228,41 @@ test('a hello with live=false reports ended', async () => {
   assert.equal(status.at(-1)[0], 'ended');
   c.close();
 });
+
+test('census: SSE `census` events reach onCensus, and censusSource() shares base / token / run path', async () => {
+  const srv = mockServer();
+  const c = new DataClient({ token: 't0', backoff: { min: 5, max: 20 } });
+  await c.init();
+  const seen = [];
+  c.connect({ onCensus: (e) => seen.push(e) });
+  srv.sources.at(-1).emit('census', { k: 3, step: 120 });
+  assert.deepEqual(seen, [{ k: 3, step: 120 }]);
+  const urls = [];
+  globalThis.fetch = async (url) => { urls.push(url); return { ok: false, status: 404 }; };
+  assert.equal(await c.censusSource().index(), null);
+  assert.equal(urls[0], '/api/census?token=t0');
+  const s = new DataClient({ runPath: 'runs/x/' }).censusSource();
+  assert.equal(s.isStatic, true);
+  await s.index();
+  assert.equal(urls[1], 'runs/x/census/index.json');
+  c.close();
+});
+
+test('W4 probe, Ask and annotations transports preserve token and JSON bodies', async () => {
+  const calls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    calls.push([url, options]);
+    const body = url.includes('annotations') && options.method !== 'POST' ? { annotations: [{ id: 'a' }] }
+      : url.includes('annotations') ? { annotation: { id: 'b' } }
+        : url.includes('ask') ? { answer: 'ok', tool_calls: [], annotations: [] }
+          : { input_kind: 'image' };
+    return { ok: true, status: 200, url, json: async () => body };
+  };
+  const c = new DataClient({ token: 'secret' });
+  assert.equal((await c.probeMeta()).input_kind, 'image');
+  assert.deepEqual(await c.annotations(), [{ id: 'a' }]);
+  assert.equal((await c.ask('why?')).answer, 'ok');
+  assert.equal((await c.addAnnotation({ target: { kind: 'run' }, text: 'note' })).id, 'b');
+  assert.deepEqual(calls.map((x) => x[0]), ['/api/probe/meta?token=secret', '/api/annotations?token=secret', '/api/ask?token=secret', '/api/annotations?token=secret']);
+  assert.equal(JSON.parse(calls[2][1].body).question, 'why?');
+});

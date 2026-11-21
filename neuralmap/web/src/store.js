@@ -9,6 +9,8 @@
 //                    'follow' (setFollow jumped to the newest frame)
 //   'follow' detail: {follow}        follow mode changed (space / LIVE / scrubbing off or onto the newest frame)
 //   'select' detail: {layer, unit}
+//   'select-neuron' detail: {id, layer, index}
+//   'hover-cluster' detail: {cluster}
 //   'roles'  detail: {roles, topk}
 //
 // Memory policy (documented caps; frames themselves are never dropped):
@@ -40,6 +42,8 @@ export class Store extends EventTarget {
     this.cursor = -1;
     this.follow = false;
     this.selection = { layer: null, unit: null };
+    this.neuronSelection = null;
+    this.hoveredCluster = null;
     this._nodes = new Map();
     this._series = new Map();       // layer -> Map(key -> [{step, v}]): lazily created, kept parallel to
                                     // frames in place (append / overwrite / splice) so held views stay live
@@ -250,7 +254,27 @@ export class Store extends EventTarget {
     const u = l === null ? null : (unit ?? null);
     if (l === this.selection.layer && u === this.selection.unit) return;
     this.selection = { layer: l, unit: u };
+    const prevNeuron = this.neuronSelection;
+    this.neuronSelection = l !== null && Number.isInteger(u) && u >= 0 ? `${l}:${u}` : null;
     this._emit('select', { ...this.selection });
+    if (this.neuronSelection !== prevNeuron) this._emit('select-neuron', {
+      id: this.neuronSelection, layer: l, index: this.neuronSelection ? u : null,
+    });
+  }
+
+  /** Select a canonical `layer:index` neuron id; null clears the shared layer/neuron selection. */
+  selectNeuron(id) {
+    if (id === null || id === undefined) { this.select(null, null); return; }
+    const m = /^(.*):(\d+)$/.exec(String(id));
+    if (!m || !m[1]) return;
+    this.select(m[1], Number(m[2]));
+  }
+
+  hoverCluster(id) {
+    const cluster = Number.isInteger(id) && id >= 0 ? id : null;
+    if (cluster === this.hoveredCluster) return;
+    this.hoveredCluster = cluster;
+    this._emit('hover-cluster', { cluster });
   }
 
   current() { return this.frames[this.cursor] ?? null; }

@@ -112,6 +112,21 @@ test('alerts window and selection', () => {
   assert.deepEqual(s.selection, { layer: null, unit: null });
 });
 
+test('canonical neuron and cluster selection are shared UI state', () => {
+  const s = new Store(), seen = [];
+  s.addEventListener('select-neuron', (e) => seen.push(e.detail));
+  s.selectNeuron('blocks.0.attn:17');
+  assert.deepEqual(s.selection, { layer: 'blocks.0.attn', unit: 17 });
+  assert.equal(s.neuronSelection, 'blocks.0.attn:17');
+  assert.deepEqual(seen.at(-1), { id: 'blocks.0.attn:17', layer: 'blocks.0.attn', index: 17 });
+  s.selectNeuron(null);
+  assert.equal(s.neuronSelection, null);
+  const clusters = [];
+  s.addEventListener('hover-cluster', (e) => clusters.push(e.detail.cluster));
+  s.hoverCluster(3); s.hoverCluster(3); s.hoverCluster(-1);
+  assert.deepEqual(clusters, [3, null]);
+});
+
 test('a held history view stays live across a replace and an out-of-order insert', () => {
   const s = new Store();
   s.setMeta({}, true);

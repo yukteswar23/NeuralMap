@@ -17,6 +17,8 @@ test('keyAction maps the transport keys', () => {
   assert.deepEqual(k('Escape'), { type: 'escape' });
   assert.deepEqual(k('Home'), { type: 'home' });
   assert.deepEqual(k('End'), { type: 'end' });
+  assert.deepEqual(k('t'), { type: 'theme' });
+  assert.deepEqual(k('T'), { type: 'theme' });
   assert.equal(k('x'), null);
 });
 

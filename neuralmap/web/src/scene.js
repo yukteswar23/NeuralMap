@@ -1,26 +1,13 @@
-// AtlasScene: the isometric instrument. Owns renderer, cameras, post-processing, picking and the
-// picture-in-picture focus view. Layer visuals are supplied from outside via addLayerObject().
+// AtlasScene: the isometric instrument. Owns renderer, cameras, picking and the picture-in-picture focus
+// view. Layer visuals are supplied from outside via addLayerObject(). Flat, print-like rendering: no
+// post-processing (no bloom), clear colour and stage colours from the active theme (setTheme()).
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { Pass } from 'three/addons/postprocessing/Pass.js';
-import { C, CSS, FONT } from './theme.js';
+import { tokens, UI_FONT, MATH_FONT } from './theme.js';
 
 const ISO_DIR = new THREE.Vector3(1, 0.82, 1).normalize();
 const CAM_DIST = 400;
-// Bloom only above the ramp's ice-white stop (luminance ~0.5): the deep-blue -> blue part of the unit
-// ramp stays crisp and readable, the high activations (ice -> yellow) and the particles glow. A low
-// threshold summed the glow of hundreds of dense pillars to white and erased the colour encoding.
-// Per-mip weights (finest -> coarsest) with radius 0: the coarse mips are what spread a coloured fog
-// over the black field around bright layers, so they are almost off and the glow stays on the pillar.
-const BLOOM = { strength: 0.75, radius: 0, threshold: 0.5, factors: [1.0, 0.7, 0.35, 0.1, 0.02] };
-// The PiP magnifies one layer to fill its viewport, so the same bloom would wash its background; use a
-// tighter, weaker glow there so the field stays black.
-const PIP_BLOOM = { strength: 0.4, radius: 0, threshold: 0.6, factors: [1.0, 0.6, 0.2, 0.05, 0.0] };
 // Horizontal room (CSS px) kept beside the fitted tower: layer labels and notes hang off its left side,
 // the depth ruler off its right. The view is shifted so the tower sits centred between the two. On a
 // narrow canvas (inspector open on a small screen) the margins shrink with it.
@@ -28,41 +15,20 @@ const FIT_MARGIN = { left: 210, right: 90, maxFrac: 0.4 };
 const LABEL_PX = 9;           // on-screen height (CSS px) of ruler label sprites, independent of zoom
 const PIP_FRACTION = 0.3;     // PiP width as a fraction of the viewport width
 const PIP_ASPECT = 4 / 3;
-const PIP_BG = C.bg;
-export const LABEL_LAYER = 1;     // text sprites live on this camera layer and are drawn after bloom
-
-/** Draws only LABEL_LAYER objects on top of the bloomed image, so text stays crisp (no glow). */
-class LabelPass extends Pass {
-  constructor(scene, camera) {
-    super();
-    this.scene = scene;
-    this.camera = camera;
-    this.needsSwap = false;
-  }
-  render(renderer, writeBuffer, readBuffer) {
-    const auto = renderer.autoClear;
-    const mask = this.camera.layers.mask;
-    renderer.autoClear = false;
-    this.camera.layers.set(LABEL_LAYER);
-    renderer.setRenderTarget(this.renderToScreen ? null : readBuffer);
-    renderer.render(this.scene, this.camera);
-    this.camera.layers.mask = mask;
-    renderer.autoClear = auto;
-  }
-}
+export const LABEL_LAYER = 1;     // text sprites live on this camera layer (main view only, not the PiP)
 
 const easeInOut = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
 
 /**
- * Crisp monospace text as a camera-facing sprite.
+ * Crisp text as a camera-facing sprite (UI type by default; `family: MATH_FONT` for numerals / maths).
  * `height` = initial world height of the whole sprite quad (texture incl. padding), not of the glyphs.
  * `sprite.userData.capRatio` = quad height / cap height, so a caller wanting glyph cap height H sets
  * scale.y = H * capRatio (AtlasScene does this for zoom-independent labels).
  */
-export function textSprite(text, { color = CSS.dim, height = 0.5, weight = 400, align = 'center' } = {}) {
+export function textSprite(text, { color = tokens().ink2, height = 0.5, weight = 400, align = 'center', family = UI_FONT } = {}) {
   const px = 64;
   const pad = Math.round(px * 0.3);           // room for bold overhang, ascenders and descenders
-  const font = `${weight} ${px}px ${FONT}`;
+  const font = `${weight} ${px}px ${family}`;
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d');
   ctx.font = font;
@@ -76,8 +42,8 @@ export function textSprite(text, { color = CSS.dim, height = 0.5, weight = 400, 
   ctx.fillText(text, pad + (m.actualBoundingBoxLeft ?? 0), canvas.height / 2);
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.minFilter = THREE.LinearFilter;
-  tex.generateMipmaps = false;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;   // labels are minified: mipmaps keep thin serifs
+  tex.generateMipmaps = true;
   const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false });
   const s = new THREE.Sprite(mat);
   s.scale.set(height * (canvas.width / canvas.height), height, 1);
@@ -111,14 +77,14 @@ export class AtlasScene {
     // renderer ---------------------------------------------------------------------------------
     const r = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
     r.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    r.setClearColor(C.bg, 1);
+    r.setClearColor(tokens().bg, 1);
     r.outputColorSpace = THREE.SRGBColorSpace;
-    r.toneMapping = THREE.NoToneMapping;      // keep the primaries pure
+    r.toneMapping = THREE.NoToneMapping;      // keep the palette colours exact
     this.renderer = r;
 
     // scene graph ------------------------------------------------------------------------------
     this.scene = new THREE.Scene();
-    this.scene.background = null;             // black clear colour, no fog
+    this.scene.background = null;             // theme clear colour, no fog
     this.world = new THREE.Group();           // layer objects (glyphs)
     this.world.name = 'world';
     this.fx = new THREE.Group();              // signal flow, particles (hidden in the PiP)
@@ -127,17 +93,17 @@ export class AtlasScene {
     this.stage.name = 'stage';
     this.scene.add(this.stage, this.world, this.fx);
 
-    this.scene.add(new THREE.HemisphereLight(0xdfe6ff, 0x05060a, 0.25));
-    const key = new THREE.DirectionalLight(0xffffff, 0.45);
-    key.position.set(6, 10, 3);
-    const rim = new THREE.DirectionalLight(0x6f80ff, 0.3);
-    rim.position.set(-8, 2, -6);
-    this.scene.add(key, rim);
+    // neutral flat lighting for the Lambert slabs: tops brightest, the two visible sides a step darker
+    this.scene.add(new THREE.AmbientLight(0xffffff, 1.6));
+    const key = new THREE.DirectionalLight(0xffffff, 1.5);
+    key.position.set(2, 10, 4);
+    this.scene.add(key);
 
     // cameras ----------------------------------------------------------------------------------
     this.camera = new THREE.OrthographicCamera(-10, 10, 10, -10, 0.1, 4000);
     this.camera.position.copy(ISO_DIR).multiplyScalar(CAM_DIST);
     this.camera.lookAt(0, 0, 0);
+    this.camera.layers.enable(LABEL_LAYER);
     this._viewHalf = 20;
 
     this.pipCamera = new THREE.OrthographicCamera(-5, 5, 5, -5, 0.1, 4000);
@@ -151,10 +117,6 @@ export class AtlasScene {
       maxPolarAngle: Math.PI * 0.49,
     });
     this.controls.addEventListener('start', () => { this._tween = null; });
-
-    // post-processing --------------------------------------------------------------------------
-    this.composer = this._makeComposer(this.camera, null, BLOOM);
-    this.pipComposer = this._makeComposer(this.pipCamera, PIP_BG, PIP_BLOOM);
 
     // DOM overlays -----------------------------------------------------------------------------
     this._buildOverlays();
@@ -188,23 +150,16 @@ export class AtlasScene {
     this.renderer.setAnimationLoop(this._loop);
   }
 
-  _makeComposer(camera, clearColor, b) {
-    const composer = new EffectComposer(this.renderer);
-    const pass = new RenderPass(this.scene, camera);
-    if (clearColor !== null) { pass.clearColor = new THREE.Color(clearColor); pass.clearAlpha = 1; }
-    composer.addPass(pass);
-    const bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), b.strength, b.radius, b.threshold);
-    if (b.factors) bloom.compositeMaterial.uniforms.bloomFactors.value = b.factors;
-    composer.addPass(bloom);
-    if (camera === this.camera) composer.addPass(new LabelPass(this.scene, camera));   // no labels in the PiP
-    composer.addPass(new OutputPass());
-    composer.bloom = bloom;
-    return composer;
-  }
-
   // ---------------------------------------------------------------------------------------------
   // public API
   // ---------------------------------------------------------------------------------------------
+
+  /** Re-colour for a theme (tokens from theme.js): clear colour and stage. Layer objects are rebuilt by
+   *  their owner (main.js), since their materials bake the palette. */
+  setTheme() {
+    this.renderer.setClearColor(tokens().bg, 1);
+    if (this.layout) this._buildStage();
+  }
 
   /**
    * Install the tower layout: builds floor grid + depth ruler. The camera is re-framed only when
@@ -321,14 +276,9 @@ export class AtlasScene {
     this._h = Math.max(1, Math.round(rect.height) || window.innerHeight);
     const w = this._w, h = this._h;
     this.renderer.setSize(w, h, false);
-    const pr = this.renderer.getPixelRatio();
-    this.composer.setPixelRatio(pr);
-    this.composer.setSize(w, h);
     const pw = Math.round(w * PIP_FRACTION);
     const ph = Math.round(Math.min(pw / PIP_ASPECT, h * 0.45));
     this._pip = { x: w - pw - this.pipInsets.right, y: this.pipInsets.bottom, w: pw, h: ph };
-    this.pipComposer.setPixelRatio(pr);
-    this.pipComposer.setSize(pw, ph);
     this._fitHalf();
     this._applyFrustum();
     this._layoutPipFrame();
@@ -344,7 +294,14 @@ export class AtlasScene {
     this.resize();
   }
 
-  /** Tear everything down: loop, listeners, layer objects, stage, fx, post-processing, DOM overlays, GL. */
+  /** Pause (hidden tab) or resume the render loop. */
+  setActive(on) {
+    this.renderer.setAnimationLoop(on ? this._loop : null);
+    if (on) this.resize();
+    else if (this._tipEl) this._tipEl.classList.remove('on');
+  }
+
+  /** Tear everything down: loop, listeners, layer objects, stage, fx, DOM overlays, GL. */
   dispose() {
     this.renderer.setAnimationLoop(null);
     for (const [t, type, fn] of this._listeners) t.removeEventListener(type, fn);
@@ -355,10 +312,6 @@ export class AtlasScene {
     for (const g of [this.stage, this.fx]) { disposeTree(g); g.clear(); }
     this._labels = [];
     this.controls.dispose();
-    for (const c of [this.composer, this.pipComposer]) {
-      for (const pass of c.passes) pass.dispose?.();
-      c.dispose();
-    }
     this._pipEl?.remove();
     this._tipEl?.remove();
     this.renderer.dispose();
@@ -394,21 +347,25 @@ export class AtlasScene {
     for (const e of this.layers.values()) this._pickables.push(...e.pickables);
   }
 
-  /** Floor grid with radial falloff, registration cross, and a depth ruler beside the tower. */
+  /** Floor grid (MATLAB grid colour, fading into the background towards the rim), registration cross,
+   *  footprint outline and a depth ruler beside the tower. Colours from the active theme. */
   _buildStage() {
     disposeTree(this.stage);
     this.stage.clear();
     this._labels = this._labels.filter((l) => l.layer !== null);   // keep glyph labels
     this._labelKey = '';
+    const T = tokens();
     const L = this.layout;
     const { bounds } = L;
     const floorY = bounds.min.y - 1.5;
 
-    // grid: grey lines, opacity .15, fading towards the rim
+    // grid: every 5th line slightly stronger; opaque colours blended towards the background by radius
     const half = Math.ceil(bounds.maxW / 2 + 9);
     const pos = [], col = [];
-    const grey = new THREE.Color(C.grey), white = new THREE.Color(C.white);
-    const seg = (x0, z0, x1, z1, major) => {
+    const bg = new THREE.Color(T.bg), minor = new THREE.Color(T.grid);
+    const major = new THREE.Color(T.grid).lerp(new THREE.Color(T.ink2), 0.3);
+    const c = new THREE.Color();
+    const seg = (x0, z0, x1, z1, isMajor) => {
       const steps = 24;
       for (let s = 0; s < steps; s++) {
         const a = s / steps, b = (s + 1) / steps;
@@ -416,29 +373,24 @@ export class AtlasScene {
         const p1 = [x0 + (x1 - x0) * b, z0 + (z1 - z0) * b];
         for (const [x, z] of [p0, p1]) {
           const r = Math.hypot(x, z) / half;
-          const f = Math.max(0, 1 - r * r) * (major ? 1 : 0.55);
-          const c = (major ? white : grey).clone().lerp(grey, major ? 0.55 : 0).multiplyScalar(f);
+          const f = Math.max(0, 1 - r * r);
+          c.copy(bg).lerp(isMajor ? major : minor, f);
           pos.push(x, floorY, z);
           col.push(c.r, c.g, c.b);
         }
       }
     };
     for (let i = -half; i <= half; i++) {
-      const major = i % 5 === 0;
-      seg(i, -half, i, half, major);
-      seg(-half, i, half, i, major);
+      const isMajor = i % 5 === 0;
+      seg(i, -half, i, half, isMajor);
+      seg(-half, i, half, i, isMajor);
     }
     const gg = new THREE.BufferGeometry();
     gg.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
     gg.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-    const grid = new THREE.LineSegments(gg, new THREE.LineBasicMaterial({
-      vertexColors: true, transparent: true, opacity: 0.15, depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    }));
+    const grid = new THREE.LineSegments(gg, new THREE.LineBasicMaterial({ vertexColors: true, depthWrite: false }));
     grid.name = 'floor-grid';
-    // vertex colours carry the radial falloff; the x5 material gain lifts the palette grey so that at
-    // opacity .15 (additive on black) it reads as a faint etched plane rather than vanishing entirely
-    grid.material.color = new THREE.Color(5, 5, 5);
+    grid.renderOrder = -1;
     this.stage.add(grid);
 
     // registration cross under the tower axis
@@ -447,9 +399,7 @@ export class AtlasScene {
       new THREE.Vector3(-cr, floorY, 0), new THREE.Vector3(cr, floorY, 0),
       new THREE.Vector3(0, floorY, -cr), new THREE.Vector3(0, floorY, cr),
     ]);
-    this.stage.add(new THREE.LineSegments(crossG, new THREE.LineBasicMaterial({
-      color: C.blue, transparent: true, opacity: 0.9,
-    })));
+    this.stage.add(new THREE.LineSegments(crossG, new THREE.LineBasicMaterial({ color: T.accent })));
 
     // footprint outline on the floor (projected envelope of the widest layer)
     const fw = bounds.maxW / 2 + 0.6;
@@ -457,7 +407,7 @@ export class AtlasScene {
       [-fw, -fw], [fw, -fw], [fw, fw], [-fw, fw], [-fw, -fw],
     ].map(([x, z]) => new THREE.Vector3(x, floorY + 0.001, z)));
     this.stage.add(new THREE.Line(fp, new THREE.LineDashedMaterial({
-      color: C.white, transparent: true, opacity: 0.18, dashSize: 0.3, gapSize: 0.25,
+      color: T.ink2, transparent: true, opacity: 0.45, dashSize: 0.3, gapSize: 0.25,
     })).computeLineDistances());
 
     // depth ruler on the screen-right side of the tower (+x, -z), clear of glyph labels (left)
@@ -471,23 +421,21 @@ export class AtlasScene {
       const len = i % (every * 5) === 0 ? 0.7 : 0.35;
       rp.push(rx, y, rz, rx + len * 0.7071, y, rz - len * 0.7071);
       if (i % every === 0) {
-        const s = textSprite(String(i).padStart(2, '0'), { color: CSS.dim, height: 0.8, align: 'left' });
+        const s = textSprite(String(i), { color: T.ink2, height: 0.8, align: 'left', family: MATH_FONT });
         s.position.set(rx + 0.85, y, rz - 0.85);
         s.layers.set(LABEL_LAYER);
         this.stage.add(s);
-        this._labels.push({ sprite: s, aspect: s.scale.x / s.scale.y, px: LABEL_PX, layer: null });
+        this._labels.push({ sprite: s, aspect: s.scale.x / s.scale.y, px: LABEL_PX + 1, layer: null });
       }
     });
     const rg = new THREE.BufferGeometry();
     rg.setAttribute('position', new THREE.Float32BufferAttribute(rp, 3));
-    this.stage.add(new THREE.LineSegments(rg, new THREE.LineBasicMaterial({
-      color: C.white, transparent: true, opacity: 0.28,
-    })));
-    const cap = textSprite('DEPTH', { color: CSS.dim, height: 0.7, align: 'left', weight: 700 });
+    this.stage.add(new THREE.LineSegments(rg, new THREE.LineBasicMaterial({ color: T.ink2 })));
+    const cap = textSprite('depth', { color: T.ink2, height: 0.7, align: 'left', weight: 500 });
     cap.position.set(rx + 0.85, top + 0.9, rz - 0.85);
     cap.layers.set(LABEL_LAYER);
     this.stage.add(cap);
-    this._labels.push({ sprite: cap, aspect: cap.scale.x / cap.scale.y, px: LABEL_PX - 1, layer: null });
+    this._labels.push({ sprite: cap, aspect: cap.scale.x / cap.scale.y, px: LABEL_PX, layer: null });
   }
 
   // DOM: PiP frame, hover tag ----------------------------------------------------------------------
@@ -498,7 +446,7 @@ export class AtlasScene {
     pip.id = 'pip';
     pip.innerHTML = `
       <span class="pip-c tl"></span><span class="pip-c tr"></span><span class="pip-c bl"></span><span class="pip-c br"></span>
-      <div class="pip-head"><span class="pip-tag">FOCUS</span><span class="pip-id"></span></div>
+      <div class="pip-head"><span class="pip-tag">Focus</span><span class="pip-id"></span></div>
       <div class="pip-foot"><span class="pip-kind"></span><span class="pip-meta"></span></div>`;
     host.appendChild(pip);
     this._pipEl = pip;
@@ -526,7 +474,7 @@ export class AtlasScene {
     this._pipEl.classList.toggle('on', !!node && this.pipEnabled);
     if (!node) return;
     this._pipEl.querySelector('.pip-id').textContent = unit === null ? node.id : `${node.id} · u${unit}`;
-    this._pipEl.querySelector('.pip-kind').textContent = node.kind.toUpperCase();
+    this._pipEl.querySelector('.pip-kind').textContent = node.kind;
     const units = node.n_units ? `${node.n_units} units` : '';
     const params = node.params ? `${fmtCount(node.params)} params` : '';
     this._pipEl.querySelector('.pip-meta').textContent = [node.label, units, params].filter(Boolean).join('  ·  ');
@@ -645,12 +593,12 @@ export class AtlasScene {
     const r = this.renderer;
     r.setScissorTest(false);
     r.setViewport(0, 0, this._w, this._h);
-    this.composer.render(dt);
+    r.render(this.scene, this.camera);
 
-    if (this._pipActive()) this._renderPip(t, dt);
+    if (this._pipActive()) this._renderPip(t);
   }
 
-  _renderPip(t, dt) {
+  _renderPip(t) {
     const sel = this.store.selection.layer;
     // slow azimuthal drift, like a specimen on a turntable
     const az = Math.PI / 4 + t * 0.18;
@@ -671,8 +619,7 @@ export class AtlasScene {
     if (this.stage.visible) { this.stage.visible = false; hidden.push(this.stage); }
     if (this.fx.visible) { this.fx.visible = false; hidden.push(this.fx); }
     for (const [id, e] of this.layers) if (id !== sel && e.object.visible) { e.object.visible = false; hidden.push(e.object); }
-    // the PiP frame already marks the selection: a bright yellow outline would bloom over the magnified
-    // layer and tint the whole view olive, so the glyph draws a neutral outline for this pass
+    // the PiP frame already marks the selection, so the glyph draws a neutral ink outline for this pass
     const pipStyle = this.layers.get(sel)?.object.userData.pipStyle;
     pipStyle?.(true);
 
@@ -680,7 +627,9 @@ export class AtlasScene {
     r.setViewport(p.x, p.y, p.w, p.h);
     r.setScissor(p.x, p.y, p.w, p.h);
     r.setScissorTest(true);
-    this.pipComposer.render(dt);
+    r.setClearColor(tokens().panel, 1);       // the specimen sits on the panel tone, framed by #pip
+    r.render(this.scene, cam);
+    r.setClearColor(tokens().bg, 1);
     r.setScissorTest(false);
     r.setViewport(0, 0, this._w, this._h);
     pipStyle?.(false);

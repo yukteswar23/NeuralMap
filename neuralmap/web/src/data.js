@@ -6,6 +6,11 @@
 // `from` for /api/frames. It advances only for frames actually accepted (new step) and, after a gap fill,
 // to max(nFrames, from + returned.length). Duplicates never advance it, so a later reconnect can never
 // skip frames published while the client was disconnected.
+//
+// Census (spec §4): censusSource() is the census fetch abstraction (census.js) bound to this client's base,
+// token and run path; live sessions announce each new census with an SSE `census` event (onCensus).
+
+import { censusSource } from './census.js';
 
 export class HttpError extends Error {
   constructor(url, status) {
@@ -50,6 +55,55 @@ export class DataClient {
   }
 
   get isStatic() { return this.runPath !== null; }
+
+  async neuronAction(action, neuron) {
+    if (this.isStatic || !this.live) throw new Error('live action unavailable');
+    const res = await fetch(this.url(`/api/${action}?neuron=${encodeURIComponent(neuron)}`), { cache: 'no-store' });
+    if (!res.ok) throw new HttpError(res.url, res.status);
+    return res.json();
+  }
+
+  probeUrl(name) {
+    return this.isStatic ? `${this.runPath}/probe/${name}` : this.url(`/api/probe/${name.replace(/\.json$/, '')}`);
+  }
+
+  async probeMeta() {
+    const url = this.isStatic ? `${this.runPath}/probe/meta.json` : '/api/probe/meta';
+    return this._get(url, { optional: true });
+  }
+
+  async probeText() {
+    const url = this.isStatic ? `${this.runPath}/probe/text.json` : '/api/probe/text';
+    return this._get(url, { optional: true });
+  }
+
+  async annotations() {
+    if (this.isStatic) return this._get(`${this.runPath}/annotations.ndjson`, { optional: true, text: true }).then((t) => t ? parseNdjson(t) : []);
+    return (await this._get('/api/annotations', { optional: true }))?.annotations ?? [];
+  }
+
+  async ask(question) {
+    if (this.isStatic) throw new Error('Ask is available only from a live NeuralMap server');
+    return this._post('/api/ask', { question });
+  }
+
+  async addAnnotation(payload) {
+    if (this.isStatic) throw new Error('Recorded static runs are read-only');
+    return (await this._post('/api/annotations', payload)).annotation;
+  }
+
+  async _post(path, payload) {
+    const url = this.url(path);
+    const res = await fetch(url, { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    let data = null; try { data = await res.json(); } catch {}
+    if (!res.ok) throw new Error(data?.error ?? `${res.status} ${url}`);
+    return data;
+  }
+
+  /** Census transport for this run (API: /api/census*, static: <run>/census/*). */
+  censusSource() {
+    return censusSource({ base: this.base, token: this.isStatic ? null : this.token, runPath: this.runPath });
+  }
 
   url(path) {
     const u = this.base + path;
@@ -127,11 +181,12 @@ export class DataClient {
    *   onFrame(frame)        one live frame from the stream
    *   onFrames(frames)      a batch recovered by a gap fill (falls back to onFrame per frame)
    *   onGraph(graph)        onRoles({roles, topk})
+   *   onCensus(entry)       a new census was written (SSE `census`; payload as sent by the server)
    *   onStatus(state, info) state: 'connecting' | 'live' | 'reconnecting' | 'degraded' | 'idle' | 'ended' (training finished)
    *                         'degraded' info: {reason: 'gap-fill', error, retryIn}
    * Returns { close() }.
    */
-  connect({ onGraph = () => {}, onFrame = () => {}, onFrames = null, onRoles = () => {}, onStatus = () => {} } = {}) {
+  connect({ onGraph = () => {}, onFrame = () => {}, onFrames = null, onRoles = () => {}, onStatus = () => {}, onCensus = () => {} } = {}) {
     if (!this.live || this.isStatic) {
       onStatus('idle', {});
       return { close() {} };
@@ -225,6 +280,7 @@ export class DataClient {
       });
       es.addEventListener('end', () => { ended = true; onStatus('ended', {}); });
       es.addEventListener('roles', (ev) => { const r = parse(ev); if (r) onRoles(r); });
+      es.addEventListener('census', (ev) => { if (!this._closed) onCensus(parse(ev) ?? {}); });
       es.addEventListener('frame', (ev) => {
         const f = parse(ev);
         if (!f) return;
