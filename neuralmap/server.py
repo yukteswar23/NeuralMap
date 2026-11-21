@@ -13,6 +13,7 @@ import re
 import socket
 import threading
 import time
+from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -215,10 +216,81 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._json(200, src.get_topk())
             if path == "/api/roles":
                 return self._json(200, src.get_roles())
+            if path == "/api/annotations":
+                run_dir = (getattr(src, "run_dir", None) or getattr(atlas, "census_run_dir", None))
+                if run_dir is None:
+                    return self._json(404, {"error": "no run directory"})
+                from .agent.annotations import AnnotationStore
+                return self._json(200, {"annotations": AnnotationStore(Path(run_dir)).list()})
             if path == "/api/stream":
                 return self._stream()
             return self._json(404, {"error": "not found"})
         self._static(path)
+
+    def do_POST(self):
+        """Token-gated Ask and annotation writes."""
+        parts = urlsplit(self.path)
+        qs = parse_qs(parts.query)
+        if parts.path not in ("/api/ask", "/api/annotations"):
+            return self._json(404, {"error": "not found"})
+        if self.atlas.token is None or not self._authorized(qs):
+            return self._json(403, {"error": "forbidden"})
+        run_dir = (getattr(self.atlas.source, "run_dir", None)
+                   or getattr(self.atlas, "census_run_dir", None))
+        if run_dir is None:
+            return self._json(404, {"error": "no run directory"})
+        if parts.path == "/api/annotations":
+            try:
+                payload = self._read_json_body()
+                from .agent.annotations import AnnotationStore
+                item = AnnotationStore(Path(run_dir)).add(
+                    payload["target"], payload["text"], payload.get("evidence", []),
+                    author=payload.get("author", "user"), supersedes=payload.get("supersedes"))
+                return self._json(201, {"annotation": item})
+            except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                return self._json(400, {"error": str(exc)})
+        try:
+            from .agent import ask as ask_module
+            client = ask_module._client()
+        except Exception:
+            return self._json(404, {"error": "Ask is unavailable without Anthropic credentials"})
+        with self.atlas._ask_lock:
+            now = time.monotonic()
+            while self.atlas._ask_requests and now - self.atlas._ask_requests[0] >= 3600:
+                self.atlas._ask_requests.popleft()
+            if self.atlas._ask_inflight or len(self.atlas._ask_requests) >= 20:
+                return self._json(429, {"error": "Ask is busy or rate limited"})
+            self.atlas._ask_inflight = True
+            self.atlas._ask_requests.append(now)
+        try:
+            payload = self._read_json_body()
+            result = ask_module.ask(payload.get("question", ""), Path(run_dir),
+                                    model=payload.get("model", "claude-opus-5-5"),
+                                    effort=payload.get("effort", "medium"), client=client)
+            return self._json(200, result)
+        except (ValueError, json.JSONDecodeError) as exc:
+            return self._json(400, {"error": str(exc)})
+        except Exception:
+            log.exception("NeuralMap Ask failed")
+            return self._json(502, {"error": "Ask request failed"})
+        finally:
+            with self.atlas._ask_lock:
+                self.atlas._ask_inflight = False
+
+    def _read_json_body(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise ValueError("invalid Content-Length") from exc
+        if length <= 0 or length > 1_000_000:
+            raise ValueError("request body must be between 1 byte and 1 MB")
+        try:
+            value = json.loads(self.rfile.read(length))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ValueError("request body must be JSON") from exc
+        if not isinstance(value, dict):
+            raise ValueError("request body must be a JSON object")
+        return value
 
     def _census(self, run_dir, path):
         parts = path.split("/")
@@ -326,6 +398,9 @@ class AtlasServer:
         self._clients_lock = threading.Lock()
         self._stopping = threading.Event()
         self._publish_warned = False
+        self._ask_lock = threading.Lock()
+        self._ask_inflight = False
+        self._ask_requests = deque()
 
     def _register(self) -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=1000)

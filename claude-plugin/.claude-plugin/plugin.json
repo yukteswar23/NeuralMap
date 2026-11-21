@@ -1,0 +1,5 @@
+{
+  "name": "neuralmap",
+  "version": "0.1.0",
+  "description": "Inspect NeuralMap training runs with evidence-backed neuron and layer queries."
+}

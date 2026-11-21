@@ -163,6 +163,26 @@ def _cmd_query(a) -> int:
         return 2
 
 
+def _cmd_ask(a) -> int:
+    if a.run_dir:
+        run_dir = Path(a.run_dir)
+        if not _check_run(run_dir):
+            return 1
+    else:
+        runs = _list_runs(Path(a.root))
+        if not runs:
+            print(json.dumps({"error": f"No runs under {a.root}."}))
+            return 1
+        run_dir = runs[0]
+    try:
+        from .agent.ask import ask
+        print(json.dumps(ask(a.question, run_dir, model=a.model, effort=a.effort), allow_nan=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="neuralmap", description="A live 3D brain atlas of neural networks.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -206,6 +226,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--arg", action="append", default=[])
     p.add_argument("--list", dest="list_tools", action="store_true")
     p.set_defaults(fn=_cmd_query)
+
+    p = sub.add_parser("ask", help="ask an evidence-grounded question about a recorded run")
+    p.add_argument("question")
+    p.add_argument("--run", dest="run_dir")
+    p.add_argument("--root", default=str(DEFAULT_ROOT))
+    p.add_argument("--model", default="claude-opus-5-5")
+    p.add_argument("--effort", choices=["low", "medium", "high"], default="medium")
+    p.set_defaults(fn=_cmd_ask)
 
     p = sub.add_parser("runs", help="list recorded runs, newest first")
     p.add_argument("--root", default=str(DEFAULT_ROOT))

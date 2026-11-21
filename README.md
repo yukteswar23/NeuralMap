@@ -115,6 +115,19 @@ A layer with an alert is never called healthy.
 
 An attention layer is labelled by its most common specialised head. Its evidence lists the mix of all heads, for example `4 heads: 3 mixed head, 1 previous-token head`. These labels describe behaviour on the sampled batch. They are not causal claims about what the head computes.
 
+## Ask about a run
+
+Install the optional Anthropic integration and provide `ANTHROPIC_API_KEY`:
+
+```bash
+pip install -e ".[torch,agent]"
+neuralmap ask "Which layers show signs of saturation?" --run .neuralmap/runs/RUN_NAME
+```
+
+Ask uses the same read-only evidence tools as `neuralmap query` and returns the tool calls with their results. Its answer is instructed to cite run evidence, label census values as probe-conditioned, and describe edge scores as magnitude heuristics rather than causal evidence. The Claude Code plugin is in `claude-plugin/`.
+
+When the atlas server is started with an access token, `POST /api/ask` accepts `{ "question": "..." }` and `GET /api/annotations` reads saved notes. `POST /api/annotations` appends a user note. Annotation records live in `annotations.ndjson`; revisions append a new record that supersedes the earlier note.
+
 ## Architecture
 
 ```text

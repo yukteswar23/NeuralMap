@@ -128,11 +128,9 @@ class Session:
             token = secrets.token_urlsafe(16)
         try:
             self.source = MemorySource(self.meta)
-            if self.census_every:
-                self.source.run_dir = self.run_dir
+            self.source.run_dir = self.run_dir
             self.server = AtlasServer(self.source, host=host, port=port, token=token)
-            if self.census_every:
-                self.server.census_run_dir = self.run_dir
+            self.server.census_run_dir = self.run_dir
             self.url = self.server.start()
         except Exception:
             log.warning("neuralmap: could not start the atlas server; recording only", exc_info=True)
