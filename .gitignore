@@ -8,3 +8,4 @@ build/
 dist/
 *.whl
 node_modules/
+.superpowers/
