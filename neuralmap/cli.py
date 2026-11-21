@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import secrets
 import sys
 import time
@@ -124,6 +125,44 @@ def _cmd_runs(a) -> int:
     return 0
 
 
+
+def _cmd_query(a) -> int:
+    from .agent.tools import TOOLS
+    if a.list_tools:
+        for name, spec in TOOLS.items():
+            print(f"{name}\t{spec['doc']}")
+        return 0
+    if a.run_dir:
+        run_dir = Path(a.run_dir)
+        if not _check_run(run_dir):
+            return 1
+    else:
+        runs = _list_runs(Path(a.root))
+        if not runs:
+            print(f"No runs under {a.root}.", file=sys.stderr)
+            return 1
+        run_dir = runs[0]
+    spec = TOOLS.get(a.tool)
+    if spec is None:
+        print(json.dumps({"error": f"unknown tool {a.tool!r}"}))
+        return 2
+    kwargs = {}
+    try:
+        for item in a.arg:
+            key, value = item.split("=", 1)
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                pass
+            kwargs[key] = value
+        result = spec["function"](run_dir, **kwargs)
+        print(json.dumps(result, allow_nan=False))
+        return 2 if "error" in result else 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="neuralmap", description="A live 3D brain atlas of neural networks.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -159,6 +198,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--every", type=int, default=10)
     p.add_argument("--neurons", type=int, help="also write a synthetic neuron census of about N neurons")
     p.set_defaults(fn=_cmd_synth)
+
+    p = sub.add_parser("query", help="query a recorded run")
+    p.add_argument("tool", nargs="?")
+    p.add_argument("--run", dest="run_dir")
+    p.add_argument("--root", default=str(DEFAULT_ROOT))
+    p.add_argument("--arg", action="append", default=[])
+    p.add_argument("--list", dest="list_tools", action="store_true")
+    p.set_defaults(fn=_cmd_query)
 
     p = sub.add_parser("runs", help="list recorded runs, newest first")
     p.add_argument("--root", default=str(DEFAULT_ROOT))
