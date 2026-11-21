@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import matplotlib
+from matplotlib import font_manager
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
@@ -11,11 +12,15 @@ import numpy as np  # noqa: E402
 
 from .protocol import graph_from_dict  # noqa: E402
 from .recorder import RunReader  # noqa: E402
+from .census.schema import CensusReader  # noqa: E402
 
-PALETTE = ["#1f3bff", "#ff2a1f", "#e0a800", "#2a9d8f", "#6c3483", "#555555"]
+PALETTE = ["#0072BD", "#D95319", "#EDB120", "#7E2F8E", "#77AC30", "#4DBEEE", "#A2142F"]
 STYLE = {
-    "font.family": "sans-serif",
-    "font.sans-serif": ["DejaVu Sans"],
+    "font.family": "serif",
+    "font.serif": ["cmr10"],
+    "mathtext.fontset": "cm",
+    "axes.formatter.use_mathtext": True,
+    "axes.unicode_minus": False,
     "font.size": 8,
     "axes.labelsize": 8,
     "axes.titlesize": 8,
@@ -25,8 +30,13 @@ STYLE = {
     "axes.linewidth": 0.6,
     "xtick.major.width": 0.6,
     "ytick.major.width": 0.6,
-    "axes.spines.top": False,
-    "axes.spines.right": False,
+    "axes.spines.top": True,
+    "axes.spines.right": True,
+    "axes.grid": True,
+    "axes.grid.axis": "both",
+    "grid.color": "#E6E6E6",
+    "grid.linewidth": 0.45,
+    "grid.alpha": 1.0,
     "axes.prop_cycle": matplotlib.cycler(color=PALETTE),
     "lines.linewidth": 1.0,
     "figure.dpi": 100,
@@ -199,6 +209,167 @@ def _fig_hists(frames, ids, out_dir, written) -> bool:
     return True
 
 
+def _subsample_rows(n: int, limit: int = 20_000, seed: int = 0) -> np.ndarray:
+    """Sorted, deterministic row sample used by large projection figures."""
+    if n <= limit:
+        return np.arange(n, dtype=np.int64)
+    return np.sort(np.random.default_rng(seed).choice(n, limit, replace=False))
+
+
+def _census_reader(run_dir):
+    reader = CensusReader(run_dir)
+    index_path = reader.root / "index.json"
+    if not index_path.is_file():
+        return None, None
+    import json
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    return reader, index
+
+
+def _fig_census_projection(reader, index, out_dir, written):
+    entries = index.get("censuses", [])
+    if not entries:
+        return []
+    last_meta = reader.meta(entries[-1]["k"])
+    layer_defs = last_meta.get("layers", [])
+    layer_names = [layer["id"] for layer in layer_defs]
+    figures = []
+    captions = {}
+    for axes_pair, suffix in [((0, 1), "u1u2"), ((0, 2), "u1u3")]:
+        entry = entries[-1]
+        pos = np.asarray(reader.array(entry["k"], "pos"), dtype=np.float32)
+        layer = np.asarray(reader.array(entry["k"], "layer"))[:, 0].astype(int)
+        cluster = np.asarray(reader.array(entry["k"], "cluster"))[:, 0].astype(int)
+        rows = _subsample_rows(len(pos))
+        fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.0))
+        for ax in axes:
+            ax.grid(True, zorder=0)
+        for layer_no, name in enumerate(layer_names):
+            pick = rows[layer[rows] == layer_no]
+            if len(pick):
+                axes[0].scatter(pos[pick, axes_pair[0]], pos[pick, axes_pair[1]], s=1.2,
+                                color=PALETTE[layer_no % len(PALETTE)], alpha=0.65, linewidths=0,
+                                label=name, rasterized=True, zorder=2)
+        axes[0].set_title("layer", loc="left")
+        if len(rows):
+            sc = axes[1].scatter(pos[rows, axes_pair[0]], pos[rows, axes_pair[1]], s=1.2,
+                                 c=cluster[rows], cmap="tab20", alpha=0.7, linewidths=0,
+                                 rasterized=True, zorder=2)
+            fig.colorbar(sc, ax=axes[1], label="cluster", fraction=0.046, pad=0.03)
+        axes[1].set_title("cluster", loc="left")
+        axes[0].set_ylabel(f"u{axes_pair[1] + 1}")
+        for ax in axes:
+            ax.set_xlabel(f"u{axes_pair[0] + 1}")
+            ax.set_aspect("equal", adjustable="datalim")
+        if len(layer_names) <= 10:
+            axes[0].legend(frameon=False, fontsize=5.5, loc="best", ncol=2)
+        name = f"census_projection_{suffix}"
+        _save(fig, out_dir, name, written)
+        figures.append((name, f"Aligned census coordinates coloured by layer and cluster; {len(rows):,} of {len(pos):,} neurons shown (fixed seed 0 subsample, maximum 20,000)."))
+    return figures
+
+
+def _fig_cluster_activity(reader, index, out_dir, written):
+    entries = index.get("censuses", [])
+    if not entries:
+        return False
+    cluster_ids = sorted({int(c) for e in entries for c in reader.array(e["k"], "cluster")[:, 0]})
+    if not cluster_ids:
+        return False
+    mat = np.full((len(cluster_ids), len(entries)), np.nan, dtype=float)
+    lookup = {cid: i for i, cid in enumerate(cluster_ids)}
+    for col, entry in enumerate(entries):
+        labels = np.asarray(reader.array(entry["k"], "cluster"))[:, 0].astype(int)
+        values = np.asarray(reader.array(entry["k"], "metrics"), dtype=float)[:, 0]
+        for cid in np.unique(labels):
+            vals = values[(labels == cid) & np.isfinite(values)]
+            if len(vals):
+                mat[lookup[int(cid)], col] = float(vals.mean())
+    fig, ax = plt.subplots(figsize=(max(3.8, 0.65 * len(entries) + 1.6), max(2.4, 0.17 * len(cluster_ids) + 1.0)))
+    cm = plt.get_cmap("viridis").copy()
+    cm.set_bad("#E6E6E6")
+    im = ax.imshow(np.ma.masked_invalid(mat), aspect="auto", interpolation="nearest", cmap=cm)
+    ax.set_yticks(range(len(cluster_ids)))
+    ax.set_yticklabels([str(c) for c in cluster_ids])
+    ax.set_xticks(range(len(entries)))
+    ax.set_xticklabels([str(e["step"]) for e in entries], rotation=30, ha="right")
+    ax.set_xlabel("training step")
+    ax.set_ylabel("persistent cluster id")
+    fig.colorbar(im, ax=ax, label="mean |a| (probe)")
+    _save(fig, out_dir, "cluster_activity_heatmap", written)
+    return True
+
+
+def _fig_census_diagnostics(reader, index, out_dir, written):
+    entries = index.get("censuses", [])
+    if not entries:
+        return False
+    steps = np.asarray([e["step"] for e in entries], float)
+    keys = ["trustworthiness", "alignment_rms", "cluster_stability", "overhead_pct"]
+    labels = ["trustworthiness", "alignment RMS", "mean cluster stability", "census overhead (%)"]
+    values = []
+    for e in entries:
+        diag = e.get("diagnostics", {})
+        clusters = reader.meta(e["k"]).get("clusters", [])
+        stability = [c.get("stability") for c in clusters
+                     if c.get("stability") is not None]
+        values.append([diag.get("trustworthiness"), diag.get("alignment_rms"),
+                       float(np.mean(stability)) if stability else None,
+                       e.get("timings", {}).get("overhead_pct")])
+    fig, axes = plt.subplots(2, 2, figsize=(6.4, 4.0), squeeze=False)
+    for i, ax in enumerate(axes.flat):
+        y = np.asarray([np.nan if row[i] is None else float(row[i]) for row in values])
+        if np.isfinite(y).any():
+            ax.plot(steps, y, marker="o", ms=3, lw=0.9, color=PALETTE[i])
+        ax.set_title(labels[i], loc="left")
+        ax.set_xlabel("training step")
+        ax.grid(True)
+    _save(fig, out_dir, "census_diagnostics", written)
+    return True
+
+
+def _fig_support_patches(reader, run_dir, entry, out_dir, written):
+    probe_meta_path = Path(run_dir) / "probe" / "meta.json"
+    sheet_path = Path(run_dir) / "probe" / "sheet.png"
+    if not probe_meta_path.is_file() or not sheet_path.is_file():
+        return []
+    import json
+    import re
+    meta = json.loads(probe_meta_path.read_text(encoding="utf-8"))
+    sheet_meta = meta.get("sheet", {})
+    if meta.get("input_kind") != "image" or not sheet_meta:
+        return []
+    image = plt.imread(sheet_path)
+    tile_h, tile_w, cols = int(sheet_meta["tile_h"]), int(sheet_meta["tile_w"]), int(sheet_meta["cols"])
+    layers = reader.meta(entry["k"]).get("layers", [])
+    metrics = np.asarray(reader.array(entry["k"], "metrics"), dtype=float)
+    tops = np.asarray(reader.array(entry["k"], "top"))
+    boxes = np.asarray(reader.array(entry["k"], "box")).reshape(-1, 3, 4)
+    results = []
+    for layer in layers:
+        if layer.get("kind") != "conv" or layer.get("box") != "support" or not layer.get("n"):
+            continue
+        start, count = int(layer["offset"]), int(layer["n"])
+        ids = np.argsort(-metrics[start:start+count, 0], kind="stable")[:6] + start
+        fig, axes = plt.subplots(len(ids), 3, figsize=(4.4, max(1.4, 1.25 * len(ids))), squeeze=False)
+        for ridx, row in enumerate(ids):
+            for j, ax in enumerate(axes[ridx]):
+                sample = int(tops[row, j])
+                sy, sx = divmod(sample, cols)
+                y0, x0, y1, x1 = (int(v) for v in boxes[row, j])
+                tile = image[sy*tile_h:(sy+1)*tile_h, sx*tile_w:(sx+1)*tile_w]
+                patch = tile[y0:y1, x0:x1]
+                if patch.size:
+                    ax.imshow(patch)
+                ax.set_title(f"{layer['id']}:{row-start}, probe {sample}", fontsize=5)
+                ax.set_axis_off()
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", layer["id"])
+        name = f"support_top_patches_{safe}"
+        _save(fig, out_dir, name, written)
+        results.append((name, f"Top probe patches for up to six {layer['id']} neurons, cropped to their measured support boxes."))
+    return results
+
+
 def _fmt(v, spec=".3g"):
     return "–" if v is None or (isinstance(v, float) and not np.isfinite(v)) else format(v, spec)
 
@@ -213,7 +384,7 @@ def _table(header, rows) -> list[str]:
     return out
 
 
-def _write_atlas(path, meta, graph, frames, roles, figures) -> None:
+def _write_atlas(path, meta, graph, frames, roles, figures, census_index=None, census_meta=None) -> None:
     final = frames[-1] if frames else {"layers": {}, "step": 0, "loss": None}
     name = meta.get("name", "run")
     L = [f"# NeuralMap report: {name}", "", "## Run", ""]
@@ -246,6 +417,22 @@ def _write_atlas(path, meta, graph, frames, roles, figures) -> None:
                  "hypothesis"], rows)
     if not rows:
         L.append("No layer graph recorded.")
+    if census_index and census_index.get("censuses"):
+        entries = census_index["censuses"]
+        L += ["", "## Neuron census", ""]
+        L += _table(["step", "census", "neurons", "trustworthiness", "alignment RMS", "overhead %"], [
+            [e["step"], e["k"], e["n"], e.get("diagnostics", {}).get("trustworthiness"),
+             e.get("diagnostics", {}).get("alignment_rms"), e.get("timings", {}).get("overhead_pct")]
+            for e in entries])
+        provenance = census_index.get("provenance", {})
+        L += ["", "Census provenance:", ""]
+        L += _table(["field", "value"], [[k, v] for k, v in provenance.items()]) + [""]
+        clusters = (census_meta or {}).get("clusters", [])
+        if clusters:
+            L += ["### Final cluster summary", ""]
+            L += _table(["cluster", "neurons", "stability", "silhouette"], [
+                [c.get("id"), c.get("size"), c.get("stability"), c.get("silhouette")] for c in clusters])
+        L += ["", "Measurements follow the definitions in `docs/measurements.md`: fingerprint, mean_abs, silent, sat, grad, top inputs, edge score, co-firing neighbours, cluster, cluster stability, trustworthiness, alignment residual, support box, and live heatmap."]
     L += ["", "## Figures", ""]
     if not figures:
         L.append("No figures (no frames recorded)." if not frames else "No figures (no plottable data).")
@@ -267,6 +454,11 @@ def generate_report(run_dir: Path, out_dir: Path | None = None) -> list[Path]:
     ids = [n.id for n in nodes]
     written: list[Path] = []
     figures: list[tuple[str, str]] = []
+    # cmr10 ships with Matplotlib; fail loudly rather than silently substituting a different face.
+    font_manager.findfont("cmr10", fallback_to_default=False)
+    census_reader, census_index = _census_reader(run_dir)
+    census_meta = (census_reader.meta(census_index["censuses"][-1]["k"])
+                   if census_reader is not None and census_index.get("censuses") else None)
     if frames:
         steps = np.array([f["step"] for f in frames], float)
         param_ids = [n.id for n in nodes if n.params and np.isfinite(_series(frames, n.id, "update_ratio")).any()]
@@ -287,7 +479,17 @@ def generate_report(run_dir: Path, out_dir: Path | None = None) -> list[Path]:
                 figures.append(("attention_entropy", "Final normalised attention entropy per head, H/log S (0 = one-hot, 1 = uniform); low values indicate sharply focused heads."))
             if _fig_hists(frames, ids, out_dir, written):
                 figures.append(("activation_histograms", "Activation histograms of the final recorded frame (up to 12 layers)."))
+    if census_reader is not None and census_index and census_index.get("censuses"):
+        with plt.rc_context(STYLE):
+            figures.extend(_fig_census_projection(census_reader, census_index, out_dir, written))
+            if _fig_cluster_activity(census_reader, census_index, out_dir, written):
+                figures.append(("cluster_activity_heatmap", "Mean probe |a| for each persistent cluster across recorded censuses; viridis encodes activity."))
+            if _fig_census_diagnostics(census_reader, census_index, out_dir, written):
+                figures.append(("census_diagnostics", "Census trustworthiness, alignment RMS, mean cluster stability, and recorded census overhead versus training step."))
+            if census_index["censuses"]:
+                figures.extend(_fig_support_patches(census_reader, run_dir,
+                                                    census_index["censuses"][-1], out_dir, written))
     atlas = out_dir / "atlas.md"
-    _write_atlas(atlas, meta, graph, frames, roles, figures)
+    _write_atlas(atlas, meta, graph, frames, roles, figures, census_index, census_meta)
     written.append(atlas)
     return written
