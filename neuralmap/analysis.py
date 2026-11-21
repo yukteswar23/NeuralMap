@@ -160,6 +160,13 @@ class Analyzer:
                 out[lid] = {"role": f"attention: {common}", "hypothesis": True,
                             "evidence": f"{len(heads)} heads: " + ", ".join(f"{c} {r}" for r, c in counts.items()),
                             "heads": heads}
+            elif s.dead_frac > 0.5 or s.sat_frac > 0.5:
+                # over threshold but not yet for dead_k sampled steps: report it, never call it healthy
+                what, frac, run = (("dying", s.dead_frac, self._dead_run.get(lid, 0)) if s.dead_frac > 0.5
+                                   else ("saturating", s.sat_frac, self._sat_run.get(lid, 0)))
+                out[lid] = {"role": f"{what} {kind}", "hypothesis": False,
+                            "evidence": f"{'dead' if what == 'dying' else 'sat'}={frac:.0%} for {run} of "
+                                        f"{self.dead_k} sampled steps needed for an alert"}
             else:
                 out[lid] = {"role": f"healthy {kind}", "hypothesis": False,
                             "evidence": f"dead={s.dead_frac:.0%}, grad={_fmt(s.grad_norm)}, upd={_fmt(s.update_ratio)}"}
