@@ -423,12 +423,19 @@ export function lineChart(canvas, series, {
   ctx.restore();
 
   if (floor) {
+    // key: the same hollow triangle as the floor markers, then the explanation
+    const kx = plot.x + 8, ky = plot.y + 8;
+    ctx.strokeStyle = STYLE.tick;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(kx - 2.5, ky - 2.5); ctx.lineTo(kx + 2.5, ky - 2.5); ctx.lineTo(kx, ky + 1.5); ctx.closePath();
+    ctx.stroke();
     ctx.font = STYLE.small;
     ctx.fillStyle = STYLE.tick;
     ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
-    ctx.fillText(n ? `▿ = 0 (${floor} step${floor === 1 ? '' : 's'}, below the log axis)`
-      : `▿ all ${floor} recorded value${floor === 1 ? '' : 's'} = 0 (log axis floor)`, plot.x + 4, plot.y + 2);
+    ctx.textBaseline = 'middle';
+    ctx.fillText(n ? `= 0 at ${floor} step${floor === 1 ? '' : 's'} (not representable on a log axis)`
+      : `all ${floor} recorded value${floor === 1 ? '' : 's'} = 0 (drawn on the axis floor)`, kx + 6, ky - 0.5);
   }
 
   if (showLegend) {

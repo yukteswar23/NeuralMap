@@ -166,6 +166,7 @@ async function main() {
   }
 
   store.setMeta(init.meta, init.live);
+  if (!init.live) linkState = 'replay';           // a recorded run served by `neuralmap serve` (no ?run=)
   store.setRoles({ roles: init.roles, topk: init.topk });
   if (init.graph) store.setGraph(init.graph);
   else setStatus('WAITING FOR GRAPH…', 'info', 'the model has not run a forward pass yet');
