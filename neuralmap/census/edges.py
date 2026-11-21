@@ -29,9 +29,21 @@ def _scores(magnitude: np.ndarray, signed_weight: np.ndarray, k: int):
 
 
 def edge_scores_linear(W: np.ndarray, prod_mean_abs: np.ndarray, k: int = 3):
-    """Return top-k incoming and outgoing signed edge scores for a Linear matrix."""
+    """Return top-k incoming and outgoing signed edge scores for a Linear matrix.
+
+    A spatial producer flattened before this layer is grouped by producer channel; its spatial
+    weights use L1 magnitude and summed sign, analogous to convolution kernel aggregation.
+    """
     weights = np.asarray(W)
-    return _scores(np.abs(weights) * np.asarray(prod_mean_abs)[None, :], weights, k)
+    activity = np.asarray(prod_mean_abs)
+    if weights.shape[1] != activity.size:
+        if not activity.size or weights.shape[1] % activity.size:
+            raise ValueError(f"Linear input width {weights.shape[1]} does not match {activity.size} producer units")
+        grouped = weights.reshape(weights.shape[0], activity.size, -1)
+        magnitude = np.abs(grouped).sum(axis=2)
+        signed = grouped.sum(axis=2)
+        return _scores(magnitude * activity[None, :], signed, k)
+    return _scores(np.abs(weights) * activity[None, :], weights, k)
 
 
 def edge_scores_conv(W: np.ndarray, prod_mean_abs: np.ndarray, k: int = 3):

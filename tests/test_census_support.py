@@ -65,6 +65,14 @@ def test_edge_scores_linear():
     assert got[1][0].tolist() == [16, -4]
 
 
+def test_edge_scores_linear_groups_flattened_spatial_weights_by_channel():
+    w = np.array([[1, -2, 3, 4, -5, 6], [2, 0, 0, -1, -1, -1]], dtype=np.float32)
+    in_id, in_s, out_id, out_s = edge_scores_linear(w, np.array([2.0, 1.0]), k=2)
+    assert np.array_equal(in_id, [[1, 0], [0, 1]])
+    assert np.allclose(np.abs(in_s.astype(float)), [[15, 12], [4, 3]])
+    assert out_id.shape == (2, 2) and out_s.shape == (2, 2)
+
+
 def test_edge_scores_conv():
     w = np.arange(2 * 3 * 3 * 3, dtype=np.float32).reshape(2, 3, 3, 3) - 20
     got = edge_scores_conv(w, np.array([1, 2, 3]), k=4)
