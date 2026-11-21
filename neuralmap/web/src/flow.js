@@ -1,32 +1,29 @@
 // Signal flow: the data path through the tower and the particles that travel it.
-//   spine        vertical tube through the layer centres (the forward data path / residual stream)
+//   spine        thin vertical tube through the layer centres (the forward data path / residual stream)
 //   data edges   straight curves between connected layers (particles ride these)
-//   skip edges   arcs bulging +X, yellow, opacity .5
-//   particles    one preallocated Points pool (fixed pixel size, drawn over the glyphs: a bright core in a
-//                dark halo, so a pulse reads on dense bright pillars as well as on the black field):
-//                forward  = yellow, src -> dst, count ∝ log(1 + mean |act| of the source layer)
-//                backward = red,    dst -> src, brightness and count ∝ normalised log10 grad_norm
+//   skip edges   arcs bulging +X in secondary ink
+//   particles    one preallocated Points pool (fixed pixel size, drawn over the glyphs: a small solid dot in
+//                a background-coloured ring, so a pulse reads on dense pillars as well as on the field):
+//                forward  = theme pulseFwd (ink: dark / yellow), src -> dst, count ∝ log(1 + mean |act| of src)
+//                backward = theme pulseBwd, dst -> src, strength and count ∝ normalised log10 grad_norm
+// Colours are read from the theme at construction (main.js rebuilds the flow on a theme change). No glow.
 // Pulses are triggered by the caller only when pulse.js shouldPulse() allows it (one new live frame or
 // one replay step); tick() only moves existing particles and never allocates.
 
 import * as THREE from 'three';
-import { C } from './theme.js';
+import { tokens } from './theme.js';
 
 const POOL = 4096;
 const LUT = 48;                 // samples per curve (arc-length uniform)
 const SPEED = 9.0;              // world units / s
 const WAVE = 0.07;              // s of delay per tower step, so a pulse travels as a wave
-const PX = 12;                  // particle sprite size in CSS px incl. its dark halo (core ~ 5.5 px)
-const CORE_GAIN = 1.7;          // core colour overdrive: above the bloom threshold, so pulses glow
+const PX = 8;                   // particle sprite size in CSS px incl. its ring (core ~ 4.5 px)
 
-const yellow = new THREE.Color(C.yellow);
-const red = new THREE.Color(C.red);
-
-/** Particle material: per-particle colour and alpha; a disc with a saturated core and a dark halo. Not
+/** Particle material: per-particle colour and alpha; a solid disc in a background-coloured ring. Not
  *  depth-tested: pulses travel the spine through the middle of dense layers and must stay visible. */
-function particleMaterial(pixelRatio) {
+function particleMaterial(pixelRatio, ring) {
   return new THREE.ShaderMaterial({
-    uniforms: { uSize: { value: PX * pixelRatio }, uGain: { value: CORE_GAIN } },
+    uniforms: { uSize: { value: PX * pixelRatio }, uRing: { value: new THREE.Color(ring) } },
     vertexShader: /* glsl */`
       uniform float uSize;
       attribute vec3 color;
@@ -40,15 +37,16 @@ function particleMaterial(pixelRatio) {
         gl_PointSize = alpha > 0.0 ? uSize : 0.0;
       }`,
     fragmentShader: /* glsl */`
-      uniform float uGain;
+      uniform vec3 uRing;
       varying vec3 vColor;
       varying float vAlpha;
       void main() {
         float r = length(gl_PointCoord * 2.0 - 1.0);
         if (r > 1.0) discard;
-        float core = 1.0 - smoothstep(0.34, 0.48, r);
-        float halo = 1.0 - smoothstep(0.7, 1.0, r);
-        gl_FragColor = vec4(vColor * uGain * core, vAlpha * max(core, 0.75 * halo));
+        float core = 1.0 - smoothstep(0.5, 0.62, r);
+        float ring = 1.0 - smoothstep(0.82, 1.0, r);
+        gl_FragColor = vec4(mix(uRing, vColor, core), vAlpha * max(core, 0.85 * ring));
+        #include <colorspace_fragment>
       }`,
     transparent: true, depthTest: false, depthWrite: false,
   });
@@ -71,20 +69,24 @@ export class SignalFlow {
     this.root.name = 'signal-flow';
     (scene3d.fx ?? scene3d.scene ?? scene3d).add(this.root);
     this.depthOf = new Map(layout.order.map((id, i) => [id, i]));
+    const T = tokens();
+    this.fwd = new THREE.Color(T.pulseFwd);
+    this.bwd = new THREE.Color(T.pulseBwd);
+    this.bg = new THREE.Color(T.bg);
 
     // spine ----------------------------------------------------------------------------------------
     const ys = layout.order.map((id) => layout.get(id).y);
     if (ys.length > 1) {
       const top = ys[0] + 0.6, bot = ys[ys.length - 1] - 0.6;
-      const spine = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, top - bot, 12, 1, true),
-        new THREE.MeshBasicMaterial({ color: C.blue }));
+      const spine = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, top - bot, 12, 1, true),
+        new THREE.MeshBasicMaterial({ color: T.ink2 }));
       spine.position.y = (top + bot) / 2;
       this.root.add(spine);
     }
 
     // edges -> curves + LUTs ---------------------------------------------------------------------------
     this.edges = [];
-    const skipMat = new THREE.LineBasicMaterial({ color: C.yellow, transparent: true, opacity: 0.5, depthWrite: false });
+    const skipMat = new THREE.LineBasicMaterial({ color: T.ink2, transparent: true, opacity: 0.75, depthWrite: false });
     for (const e of graph.edges ?? []) {
       const a = layout.get(e.src), b = layout.get(e.dst);
       if (!a || !b) continue;
@@ -118,7 +120,7 @@ export class SignalFlow {
     this.pT = new Float32Array(POOL);              // progress along the edge (may start < 0 = delayed)
     this.pDir = new Int8Array(POOL);               // +1 forward, -1 backward
     this.pBright = new Float32Array(POOL);
-    this.pKind = new Uint8Array(POOL);             // 0 forward (yellow), 1 backward (red)
+    this.pKind = new Uint8Array(POOL);             // 0 forward, 1 backward
     this.cursor = 0;
     this.alive = 0;
     const g = new THREE.BufferGeometry();
@@ -126,7 +128,7 @@ export class SignalFlow {
     g.setAttribute('color', new THREE.BufferAttribute(this.col, 3).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute('alpha', new THREE.BufferAttribute(this.alpha, 1).setUsage(THREE.DynamicDrawUsage));
     g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e5);
-    this.points = new THREE.Points(g, particleMaterial(scene3d.renderer?.getPixelRatio?.() ?? 1));
+    this.points = new THREE.Points(g, particleMaterial(scene3d.renderer?.getPixelRatio?.() ?? 1, T.bg));
     this.points.frustumCulled = false;
     this.points.renderOrder = 30;                  // after the glyphs (not depth-tested)
     this.root.add(this.points);
@@ -147,7 +149,7 @@ export class SignalFlow {
     }
   }
 
-  /** Forward pass: yellow particles along every data edge, count ∝ log(1 + mean |act| of src). */
+  /** Forward pass: particles along every data edge, count ∝ log(1 + mean |act| of src). */
   pulseForward(frame) {
     const L = frame?.layers;
     if (!L) return;
@@ -161,7 +163,7 @@ export class SignalFlow {
     }
   }
 
-  /** Backward pass: red particles dst -> src. Brightness and count ∝ log10 grad_norm normalised by the
+  /** Backward pass: particles dst -> src. Strength and count ∝ log10 grad_norm normalised by the
    *  run's log10 grad_norm range across layers (Store.runStats: gradLogLo/Hi over all loaded frames, so
    *  a replay step looks the same however often it is revisited); a vanishing gradient therefore sends
    *  few, dim particles. The gradient of the edge = grad_norm of its src layer (the parameters the
@@ -217,9 +219,9 @@ export class SignalFlow {
       pos[o + 1] = l[a + 1] + (l[b + 1] - l[a + 1]) * f;
       pos[o + 2] = l[a + 2] + (l[b + 2] - l[a + 2]) * f;
       const fade = Math.min(1, t * 6, (1 - t) * 6);  // ease in/out at the ends
-      const br = this.pBright[i];                      // data: brightness of the core
-      const c = this.pKind[i] ? red : yellow;
-      col[o] = c.r * br; col[o + 1] = c.g * br; col[o + 2] = c.b * br;
+      const br = this.pBright[i];                      // data: strength = contrast against the field
+      const c = this.pKind[i] ? this.bwd : this.fwd, g0 = this.bg;
+      col[o] = g0.r + (c.r - g0.r) * br; col[o + 1] = g0.g + (c.g - g0.g) * br; col[o + 2] = g0.b + (c.b - g0.b) * br;
       alpha[i] = fade * (0.45 + 0.55 * br);
     }
     const g = this.points.geometry;

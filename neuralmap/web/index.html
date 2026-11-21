@@ -13,14 +13,21 @@
   }
 }
 </script>
+<link rel="stylesheet" href="./vendor/katex/katex.min.css">
 <link rel="stylesheet" href="./src/style.css">
+<script>
+  // first paint in the remembered theme (theme.js applyTheme takes over once the modules load)
+  try { var t = new URLSearchParams(location.search).get('theme') || localStorage.getItem('nm.theme');
+        if (t === 'dark' || t === 'light') document.documentElement.dataset.theme = t; } catch (e) {}
+</script>
+<script defer src="./vendor/katex/katex.min.js"></script>
 </head>
 <body>
 <canvas id="atlas" tabindex="0"></canvas>
 <div id="hud"></div>
 <div id="inspector"></div>
 <div id="timeline"></div>
-<div id="status" class="status info"><div class="status-main">CONNECTING…</div></div>
+<div id="status" class="status info"><div class="status-main">Connecting…</div></div>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>

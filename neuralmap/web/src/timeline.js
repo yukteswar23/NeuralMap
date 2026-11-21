@@ -1,10 +1,12 @@
-// Bottom transport bar: play/pause, a step-axis scrubber (canvas: faint loss trace, red alert ticks,
-// yellow cursor), the step readout and a LIVE button that re-enables follow.
-// Keyboard: space play/pause, ← / → one frame (shift or PageUp / PageDown: 10), Home / End, L live.
+// Bottom transport bar: play/pause, a step-axis scrubber (canvas: faint loss trace, alert ticks, accent
+// cursor; colours from the theme), the step readout and a LIVE button that re-enables follow.
+// Keyboard: space play/pause, ← / → one frame (shift or PageUp / PageDown: 10), Home / End, L live,
+// T theme (handled by main.js).
 // The scrubber is a focusable ARIA slider (Tab to it); the keys work globally and while it is focused.
 // Replay "play" advances the cursor at PLAY_FPS; each step is a 'user' cursor move of +1 (pulses).
 
 import { prepCanvas, niceTicks, fmtTick, STYLE } from './charts.js';
+import { themeEvents, withAlpha } from './theme.js';
 import { lossPoints, envelope } from './series.js';
 
 export const PLAY_FPS = 8;
@@ -13,6 +15,7 @@ export const PLAY_FPS = 8;
  * Map a keydown to a transport action, or null. Pure (tests): takes {key, shiftKey, ctrlKey, metaKey,
  * altKey, target}. Keys typed into text fields and chorded shortcuts are left to the browser.
  *   -> {type:'toggle'} | {type:'step', delta} | {type:'home'} | {type:'end'} | {type:'live'} | {type:'escape'}
+ *      | {type:'theme'}
  */
 export function keyAction(e) {
   if (!e || e.ctrlKey || e.metaKey || e.altKey) return null;
@@ -29,6 +32,7 @@ export function keyAction(e) {
     case 'Home': return { type: 'home' };
     case 'End': return { type: 'end' };
     case 'l': case 'L': return { type: 'live' };
+    case 't': case 'T': return { type: 'theme' };
     case 'Escape': case 'Esc': return { type: 'escape' };
     default: return null;
   }
@@ -69,14 +73,14 @@ export class Timeline {
     el.innerHTML = `
       <button class="tl-play" type="button" title="play / pause  (space)" aria-label="play"></button>
       <div class="tl-read">
-        <div class="tl-step"><span class="k">STEP</span><span class="v">—</span></div>
+        <div class="tl-step"><span class="k">Step</span><span class="v">—</span></div>
         <div class="tl-idx">— / —</div>
       </div>
       <div class="tl-track" role="slider" tabindex="0" aria-label="training step (frame)" aria-valuemin="0" aria-orientation="horizontal">
         <canvas class="tl-canvas"></canvas>
       </div>
       <button class="tl-live" type="button" title="follow the newest frame  (L)">LIVE</button>
-      <div class="tl-keys"><b>SPACE</b> play <b>←→</b> step <b>L</b> live <b>ESC</b> close</div>`;
+      <div class="tl-keys"><b>Space</b> play <b>←→</b> step <b>L</b> live <b>T</b> theme <b>Esc</b> close</div>`;
     this.$play = el.querySelector('.tl-play');
     this.$step = el.querySelector('.tl-step .v');
     this.$idx = el.querySelector('.tl-idx');
@@ -94,7 +98,7 @@ export class Timeline {
 
     this._key = (e) => {
       const a = keyAction(e);
-      if (!a || a.type === 'escape') return;
+      if (!a || a.type === 'escape' || a.type === 'theme') return;
       e.preventDefault();
       if (a.type === 'toggle') this.toggle();
       else if (a.type === 'step') this.step(a.delta);
@@ -115,6 +119,7 @@ export class Timeline {
     store.addEventListener('graph', data);
     store.addEventListener('cursor', () => this._schedule());
     store.addEventListener('follow', () => this._schedule());
+    themeEvents.addEventListener('theme', () => this._schedule());
     if (typeof ResizeObserver !== 'undefined') {
       this._ro = new ResizeObserver(() => this._schedule());
       this._ro.observe(this.$track);
@@ -180,7 +185,7 @@ export class Timeline {
     const f = s.current();
     const n = s.frames.length;
     this.$step.textContent = f ? String(f.step) : '—';
-    this.$idx.textContent = n ? `${s.cursor + 1} / ${n}` : '0 FRAMES';
+    this.$idx.textContent = n ? `frame ${s.cursor + 1} / ${n}` : 'no frames';
     const playing = s.live ? s.follow : this.player.playing;
     this.$play.classList.toggle('on', playing);
     this.$play.setAttribute('aria-label', playing ? 'pause' : 'play');
@@ -206,7 +211,8 @@ export class Timeline {
       ctx.strokeStyle = STYLE.grid;
       ctx.beginPath(); ctx.moveTo(x0, snap(base)); ctx.lineTo(x1, snap(base)); ctx.stroke();
       ctx.fillStyle = STYLE.empty; ctx.textAlign = 'center';
-      ctx.fillText('NO FRAMES YET', w / 2, base + 11);
+      ctx.font = STYLE.small;
+      ctx.fillText('No frames yet', w / 2, base + 11);
       return;
     }
     const s0 = fr[0].step, s1 = fr[fr.length - 1].step;
@@ -222,7 +228,7 @@ export class Timeline {
       let lo = Infinity, hi = -Infinity;
       for (const e of env) { if (e.lo < lo) lo = e.lo; if (e.hi > hi) hi = e.hi; }
       const yy = (v) => (hi > lo ? base - 3 - ((v - lo) / (hi - lo)) * 14 : base - 10);
-      ctx.strokeStyle = 'rgba(242,242,242,0.30)';
+      ctx.strokeStyle = withAlpha(STYLE.ink2, 0.45);
       ctx.beginPath();
       env.forEach((e, i) => { const px = x(e.x); if (i) ctx.lineTo(px, yy(e.hi)); else ctx.moveTo(px, yy(e.hi)); });
       ctx.stroke();
@@ -230,17 +236,17 @@ export class Timeline {
     // baseline + played part
     const c = this.store.cursor;
     const cx = x(fr[Math.max(0, c)].step);
-    ctx.strokeStyle = 'rgba(242,242,242,0.22)';
+    ctx.strokeStyle = STYLE.grid;
     ctx.beginPath(); ctx.moveTo(x0, snap(base)); ctx.lineTo(x1, snap(base)); ctx.stroke();
-    ctx.strokeStyle = 'rgba(242,242,242,0.75)';
+    ctx.strokeStyle = STYLE.ink;
     ctx.beginPath(); ctx.moveTo(x0, snap(base)); ctx.lineTo(cx, snap(base)); ctx.stroke();
     // step axis: nice ticks + labels
     const t = niceTicks(s0, s1 === s0 ? s0 + 1 : s1, 7);
-    ctx.font = STYLE.small;
-    ctx.fillStyle = STYLE.tick;
+    ctx.font = STYLE.font;
+    ctx.fillStyle = STYLE.ink2;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
-    ctx.strokeStyle = 'rgba(242,242,242,0.35)';
+    ctx.strokeStyle = STYLE.ink2;
     ctx.beginPath();
     let last = -Infinity;
     for (const v of t?.ticks ?? []) {
@@ -253,14 +259,14 @@ export class Timeline {
       if (ax - tw / 2 > last + 8) { ctx.fillText(s, ax, base + 6); last = ax + tw / 2; }
     }
     ctx.stroke();
-    // alert ticks (red) above the baseline
-    ctx.fillStyle = '#ff2a1f';
+    // alert ticks above the baseline
+    ctx.fillStyle = STYLE.alert;
     for (const f of fr) {
       if (!f.alerts?.length) continue;
       ctx.fillRect(Math.round(x(f.step) * dpr) / dpr - 1, base - 9, 2, 7);
     }
-    // cursor: yellow hairline + handle
-    ctx.fillStyle = '#f4e409';
+    // cursor: accent hairline + handle
+    ctx.fillStyle = STYLE.cursor;
     ctx.fillRect(Math.round(cx * dpr) / dpr - 1, base - 12, 2, 16);
     ctx.beginPath();
     ctx.moveTo(cx - 4, base - 16); ctx.lineTo(cx + 4, base - 16); ctx.lineTo(cx, base - 11.5); ctx.closePath();

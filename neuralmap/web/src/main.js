@@ -1,5 +1,7 @@
 // Entry point: wire DataClient -> Store -> AtlasScene, build one glyph per layer plus the signal flow,
 // drive them from the store's cursor, and mount the HUD (top-left), timeline (bottom) and inspector (right).
+// Theme: light by default, ?theme= or the remembered choice; the HUD button or the T key toggles it.
+// The vendored fonts are loaded before anything draws text to a canvas.
 
 import { DataClient, HttpError } from './data.js';
 import { Store } from './store.js';
@@ -9,8 +11,9 @@ import { createGlyph } from './glyphs.js';
 import { SignalFlow } from './flow.js';
 import { shouldPulse } from './pulse.js';
 import { Hud } from './hud.js';
-import { Timeline } from './timeline.js';
+import { Timeline, keyAction } from './timeline.js';
 import { Inspector } from './inspector.js';
+import { applyTheme, initialTheme, nextTheme, themeEvents } from './theme.js';
 
 const params = new URLSearchParams(location.search);
 const token = params.get('token');
@@ -43,9 +46,22 @@ function setStatus(text, kind = 'info', detail = '') {
 // loading, warnings and errors.
 const hideStatus = () => { if (statusEl.className !== 'status hidden') { statusEl.className = 'status hidden'; statusEl.innerHTML = ''; } };
 
+/** Wait (bounded) for the vendored faces canvas text uses: Instrument Sans (UI) and KaTeX (maths). */
+async function loadFonts(timeoutMs = 3000) {
+  if (!document.fonts?.load) return;
+  const faces = ['400 13px "Instrument Sans"', '500 13px "Instrument Sans"', '600 13px "Instrument Sans"',
+    '400 12px KaTeX_Main', 'italic 400 12px KaTeX_Math'];
+  await Promise.race([
+    Promise.all(faces.map((f) => document.fonts.load(f).catch(() => null))),
+    new Promise((r) => setTimeout(r, timeoutMs)),
+  ]);
+}
+
 // ------------------------------------------------------------------------------------------------
 
 async function main() {
+  applyTheme(initialTheme());
+  await loadFonts();
   const store = new Store();
   const scene = new AtlasScene($('atlas'), store);
   const client = new DataClient({ token, runPath });
@@ -58,7 +74,7 @@ async function main() {
   let hover = null;
   let linkState = runPath ? 'replay' : 'connecting';
   let pulseCount = 0;                               // number of pulses emitted (automation / tests)
-  window.neuralmap = { store, scene, client, player, glyphs, hud, timeline, inspector, get flow() { return flow; }, get pulses() { return pulseCount; } };   // debugging / automation
+  window.neuralmap = { store, scene, client, player, glyphs, hud, timeline, inspector, applyTheme, get flow() { return flow; }, get pulses() { return pulseCount; } };   // debugging / automation
 
   const restyle = () => {
     for (const [id, g] of glyphs) {
@@ -88,20 +104,17 @@ async function main() {
   };
 
   let graphSig = null;
-  const buildGraph = (graph) => {
-    renderHud(graph);                               // text (labels, params, framework) always refreshed
-    const sig = graphSignature(graph);
-    if (sig === graphSig) return;                   // same structure: keep scene objects and camera
-    graphSig = sig;
+  let layout = null;
+  /** (Re)create glyphs and the signal flow for the current layout; materials bake the theme palette. */
+  const buildObjects = (graph) => {
     scene.clearLayers();
     glyphs.clear();
     flow?.dispose();
     flow = null;
-    if (!graph) return;
-    const layout = computeLayout(graph);
-    scene.setLayout(layout, { refit: true });      // first graph or a structural change
+    if (!graph || !layout) return;
+    const index = new Map(layout.order.map((id, i) => [id, i]));
     for (const node of graph.nodes) {
-      const g = createGlyph(node, layout.get(node.id));
+      const g = createGlyph(node, layout.get(node.id), { index: index.get(node.id) ?? 0 });
       glyphs.set(node.id, g);
       scene.addLayerObject(node.id, g.group, g.pickables, (hit) => g.unitAt(hit), () => g.dispose());
     }
@@ -109,6 +122,24 @@ async function main() {
     applyFrame(store.current(), 0);
     restyle();
   };
+  const buildGraph = (graph) => {
+    renderHud(graph);                               // text (labels, params, framework) always refreshed
+    const sig = graphSignature(graph);
+    if (sig === graphSig) return;                   // same structure: keep scene objects and camera
+    graphSig = sig;
+    layout = graph ? computeLayout(graph) : null;
+    if (layout) scene.setLayout(layout, { refit: true });   // first graph or a structural change
+    buildObjects(graph);
+  };
+
+  // theme: stage + glyphs + flow are rebuilt (camera, selection and cursor kept); panels redraw themselves
+  themeEvents.addEventListener('theme', () => {
+    scene.setTheme();
+    buildObjects(store.graph);
+  });
+  const toggleTheme = () => applyTheme(nextTheme());
+  hud.onThemeToggle(toggleTheme);
+  window.addEventListener('keydown', (e) => { if (keyAction(e)?.type === 'theme') { e.preventDefault(); toggleTheme(); } });
 
   scene.onTick((dt, t) => {
     for (const g of glyphs.values()) g.tick(dt, t);
@@ -130,7 +161,7 @@ async function main() {
     hud.setPlaying(player.playing);
     if (!store.graph || linkState === 'reconnecting') return;
     if (degraded) {
-      setStatus('LIVE · RECOVERING FRAMES', 'warn', `${degraded.error} — retrying every ≤ ${(degraded.retryIn / 1000).toFixed(0)} s`);
+      setStatus('Live · recovering frames', 'warn', `${degraded.error} — retrying every ≤ ${(degraded.retryIn / 1000).toFixed(0)} s`);
       return;
     }
     hideStatus();
@@ -154,14 +185,14 @@ async function main() {
   store.addEventListener('frames', () => { applyFrame(store.current(), 0); readout(); });
   store.addEventListener('frame', () => { if (!store.follow) applyFrame(store.current(), 0); });
 
-  setStatus(runPath ? 'LOADING RUN…' : 'CONNECTING…', 'info', runPath ?? location.host);
+  setStatus(runPath ? 'Loading run…' : 'Connecting…', 'info', runPath ?? location.host);
   let init;
   try {
     init = await client.init();
   } catch (err) {
     console.error('[neuralmap]', err);
     const what = err instanceof HttpError ? `HTTP ${err.status} · ${err.url}` : String(err.message ?? err);
-    setStatus('NO DATA', 'error', what + (runPath ? '  —  is ?run= a run directory served by this host?' : '  —  is the NeuralMap server running?'));
+    setStatus('No data', 'error', what + (runPath ? '  —  is ?run= a run directory served by this host?' : '  —  is the NeuralMap server running?'));
     return;
   }
 
@@ -169,7 +200,7 @@ async function main() {
   if (!init.live) linkState = 'replay';           // a recorded run served by `neuralmap serve` (no ?run=)
   store.setRoles({ roles: init.roles, topk: init.topk });
   if (init.graph) store.setGraph(init.graph);
-  else setStatus('WAITING FOR GRAPH…', 'info', 'the model has not run a forward pass yet');
+  else setStatus('Waiting for graph…', 'info', 'the model has not run a forward pass yet');
   store.setFrames(init.frames);
   if (!init.live && store.frames.length) {
     // replay opens on the final state, or on ?step=N (last frame at or before N)
@@ -195,7 +226,7 @@ async function main() {
         if (state === 'degraded') { degraded = info; linkState = 'live'; readout(); return; }
         if (state === 'live' && info.recovered) degraded = null;
         linkState = state;
-        if (state === 'reconnecting') { hud.setLink('reconnecting'); setStatus('RECONNECTING…', 'warn', `retry in ${(info.delay / 1000).toFixed(0)} s`); }
+        if (state === 'reconnecting') { hud.setLink('reconnecting'); setStatus('Reconnecting…', 'warn', `retry in ${(info.delay / 1000).toFixed(0)} s`); }
         else readout();
       },
     });
@@ -213,5 +244,5 @@ function graphSignature(g) {
 
 main().catch((err) => {
   console.error('[neuralmap] fatal', err);
-  setStatus('ERROR', 'error', String(err?.message ?? err));
+  setStatus('Error', 'error', String(err?.message ?? err));
 });

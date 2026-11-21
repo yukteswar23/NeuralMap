@@ -93,3 +93,33 @@ def test_node_unit_suites():
     assert files
     r = subprocess.run([node, "--test", *files], capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stdout[-4000:] + r.stderr[-2000:]
+
+
+def test_vendored_fonts_and_katex():
+    """KaTeX (MIT) and Instrument Sans (OFL) are vendored, linked, and every referenced woff2 exists."""
+    kx = WEB / "vendor" / "katex"
+    for f in ("katex.min.js", "katex.min.css", "LICENSE"):
+        assert (kx / f).is_file(), f
+    assert "MIT" in (kx / "LICENSE").read_text(encoding="utf-8")
+    css = (kx / "katex.min.css").read_text(encoding="utf-8")
+    woff2 = set(re.findall(r"url\((fonts/[^)]+\.woff2)\)", css))
+    assert len(woff2) >= 19 and {"fonts/KaTeX_Main-Regular.woff2", "fonts/KaTeX_Math-Italic.woff2"} <= woff2
+    for f in woff2:
+        assert (kx / f).is_file(), f
+    inst = WEB / "fonts" / "instrument-sans"
+    for w in (400, 500, 600):
+        assert (inst / f"instrument-sans-latin-{w}-normal.woff2").is_file(), w
+    assert "SIL Open Font License" in (inst / "OFL.txt").read_text(encoding="utf-8")
+    html = (WEB / "index.html").read_text(encoding="utf-8")
+    assert 'href="./vendor/katex/katex.min.css"' in html and 'src="./vendor/katex/katex.min.js"' in html
+    style = (WEB / "src" / "style.css").read_text(encoding="utf-8")
+    for url in re.findall(r'url\("([^"]+)"\)', style):
+        assert (WEB / "src" / url).resolve().is_file(), url
+
+
+def test_no_bloom_or_postprocessing():
+    """Spec §2: no bloom in either theme; the post-processing addons are not shipped."""
+    assert not (WEB / "vendor" / "addons" / "postprocessing").exists()
+    for js in (WEB / "src").rglob("*.js"):
+        text = js.read_text(encoding="utf-8")
+        assert "UnrealBloomPass" not in text and "EffectComposer" not in text, js.name

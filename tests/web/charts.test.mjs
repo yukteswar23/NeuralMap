@@ -82,7 +82,7 @@ test('tick and readout formatting', () => {
   assert.equal(fmtNum(0), '0');
 });
 
-test('ramp is luminance-monotone from near-black to yellow', () => {
+test('ramp (viridis) is luminance-monotone from dark purple to yellow', () => {
   const lum = ([r, g, b]) => 0.2126 * (r / 255) ** 2.2 + 0.7152 * (g / 255) ** 2.2 + 0.0722 * (b / 255) ** 2.2;
   let prev = -1;
   for (let i = 0; i <= 100; i++) {
@@ -90,7 +90,8 @@ test('ramp is luminance-monotone from near-black to yellow', () => {
     assert.ok(L >= prev - 1e-9, `ramp luminance drops at ${i / 100}`);
     prev = L;
   }
-  assert.deepEqual(rampRGB(1), [244, 228, 9]);
+  assert.deepEqual(rampRGB(0), [68, 1, 84]);
+  assert.deepEqual(rampRGB(1), [253, 231, 37]);
   assert.deepEqual(rampRGB(-3), rampRGB(0));
   assert.deepEqual(rampRGB(NaN), rampRGB(0));
 });

@@ -2,7 +2,7 @@
 // from protocol.LayerStats; the binding is stated next to the code that draws it. The only motion that
 // is not data is the alert pulse on the outline.
 //
-// createGlyph(node, box) -> {
+// createGlyph(node, box, {index}) -> {      index: tower order of the layer (categorical colour)
 //   group, pickables, update(stats, frameDelta, ctx), setSelected(bool), setHover(bool),
 //   setAlert(kind|null), unitAt(intersection) -> int|null, tick(dt, t), dispose()
 // }
@@ -11,10 +11,14 @@
 //   meanAbsMax  per-layer max of mean |act| over all loaded frames               -> collar normaliser
 //   trimmed     frame.trimmed ({payload, units}) when the store dropped heavy payloads of old frames
 //
+// Look (spec §2, §7): flat Lambert slabs in the layer's categorical colour, ink edge lines, viridis unit
+// pillars with hairline face edges (MATLAB bar3), no glow. Colours come from the theme active at creation;
+// main.js rebuilds the glyphs on a theme change.
+//
 // Honest states (never conflated):
-//   dead unit         unit_act < 1e-6       grey hollow cage stub (+ dim red cap while a dead alert is on)
-//   non-finite unit   unit_act NaN / null    red cap stub
-//   non-finite layer  stats.nonfinite        data tinted red + "NON-FINITE" note
+//   dead unit         unit_act < 1e-6       hollow cage stub in the theme's dead tone (+ alert cap while a dead alert is on)
+//   non-finite unit   unit_act NaN / null    alert-colour cap stub
+//   non-finite layer  stats.nonfinite        data tinted alert colour + "Non-finite values" note
 //   no data           layer missing / unsupported / unit_act absent / null act_std
 //                     -> data hidden, dashed dim outline, note ("NO DATA", "UNSUPPORTED", ...)
 //   trimmed payload   thumbnails / unit_act not retained for old frames -> hidden + "NOT RETAINED" note
@@ -23,27 +27,32 @@
 // straight into the existing DataTexture buffers); note textures are built once per variant on first use.
 
 import * as THREE from 'three';
-import { C, CSS, FONT } from './theme.js';
+import { tokens, layerColor, viridis, UI_FONT } from './theme.js';
 import { disposeTree } from './scene.js';
 import { decodeB64Into } from './b64.js';
 
 /** Legend strings for the HUD (Task 12): how heights / colours / thumbnails are normalised. */
 export const LEGEND = {
   heights: 'heights: per-layer, normalised to run max',
-  colour: 'colour: deep blue → blue → white → yellow = 0 → run max (luminance increases monotonically)',
+  colour: 'colour: viridis, 0 → run max (luminance increases monotonically)',
   thumbnails: 'thumbnails: each 16×16 tile min–max normalised on its own',
-  dead: 'grey hollow stub = dead unit (mean |act| < 1e-6); red cap = non-finite',
+  dead: 'hollow stub = dead unit (mean |act| < 1e-6); alert-colour cap = non-finite',
 };
 
 // ------------------------------------------------------------------------------------------------
 // shared helpers
 // ------------------------------------------------------------------------------------------------
 
-const COL = {
-  blue: new THREE.Color(C.blue), yellow: new THREE.Color(C.yellow), red: new THREE.Color(C.red),
-  white: new THREE.Color(C.white), grey: new THREE.Color(C.grey), deepBlue: new THREE.Color(0x0a1238),
-  capDim: new THREE.Color(C.red).multiplyScalar(0.35),
-};
+/** Theme colours as THREE.Color (linear), read once per glyph build. */
+function palette() {
+  const t = tokens();
+  const c = (h) => new THREE.Color(h);
+  return {
+    ink: c(t.ink), ink2: c(t.ink2), grid: c(t.grid), bg: c(t.bg), accent: c(t.accent), alert: c(t.alert),
+    dead: c(t.dead), edge: c(t.edge), capDim: c(t.alert).lerp(c(t.bg), 0.55),
+    css: t,
+  };
+}
 const DEAD_EPS = 1e-6;                 // unit_act below this = dead unit (brief)
 const TWEEN_RATE = 10;                 // 1/s: exponential approach of animated values to their targets
 const _m = new THREE.Matrix4();
@@ -56,30 +65,26 @@ const _up = new THREE.Vector3(0, 1, 0);
 const clamp01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
 const finite = (x) => typeof x === 'number' && Number.isFinite(x);
 
-// Unit / thumbnail colour ramp. Stops in linear RGB with strictly increasing luminance, so brightness
-// alone orders the values and no stop sits on a neutral grey (grey is reserved for dead units):
-//   0.00 deep blue (L .02) -> 0.40 palette blue (L .10) -> 0.75 ice white (L .58) -> 1.00 yellow (L .86)
-const RAMP_T = [0, 0.4, 0.75, 1];
-const RAMP = [
-  new THREE.Color().setRGB(0.006, 0.012, 0.16, THREE.LinearSRGBColorSpace),
-  new THREE.Color(C.blue),
-  new THREE.Color().setRGB(0.42, 0.58, 1.0, THREE.LinearSRGBColorSpace),
-  new THREE.Color(C.yellow).multiplyScalar(1.15),
-];
+// Unit / thumbnail colour map: viridis (theme.js), luminance-monotone so brightness alone orders the
+// values; no stop is a neutral grey (grey tones are reserved for dead units). 256-entry LUT so update()
+// never allocates.
+const VLUT = Array.from({ length: 256 }, (_, i) => {
+  const [r, g, b] = viridis(i / 255);
+  return new THREE.Color().setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
+});
 function rampColor(out, a) {
-  a = clamp01(a);
-  let i = 0;
-  while (i < 2 && a > RAMP_T[i + 1]) i++;
-  const f = (a - RAMP_T[i]) / (RAMP_T[i + 1] - RAMP_T[i]);
-  return out.copy(RAMP[i]).lerp(RAMP[i + 1], f);
+  return out.copy(VLUT[Math.round(clamp01(a) * 255)]);
 }
-const glslColor = (c) => `vec3(${c.r.toFixed(4)}, ${c.g.toFixed(4)}, ${c.b.toFixed(4)})`;
+// sRGB viridis stops for the thumbnail shader (written straight to the sRGB canvas: no colour-space chunk)
+const VSTOPS = Array.from({ length: 16 }, (_, i) => new THREE.Vector3(...viridis(i / 15).map((v) => v / 255)));
 
-/** Thumbnail material: same luminance-monotone ramp as the units. Each tile is min-max normalised on
- *  its own by the recorder (protocol.encode_u8_16x16), so tiles compare shapes, not magnitudes. */
-function rampMaterial(texture, { billboard = false, size = 1, gain = 0.6 } = {}) {
+/** Thumbnail material: viridis like the units, framed by a thin ink2 edge. Each tile is min-max normalised
+ *  on its own by the recorder (protocol.encode_u8_16x16), so tiles compare shapes, not magnitudes. */
+function rampMaterial(texture, { billboard = false, size = 1, frame = '#5A5A5A' } = {}) {
+  const fc = [1, 3, 5].map((i) => parseInt(frame.slice(i, i + 2), 16) / 255);   // sRGB, like the stops
   return new THREE.ShaderMaterial({
-    uniforms: { map: { value: texture }, uSize: { value: size }, uGain: { value: gain } },
+    uniforms: { map: { value: texture }, uSize: { value: size }, uStops: { value: VSTOPS },
+      uFrame: { value: new THREE.Vector3(...fc) } },
     defines: billboard ? { BILLBOARD: '' } : {},
     side: THREE.DoubleSide,
     vertexShader: /* glsl */`
@@ -97,19 +102,20 @@ function rampMaterial(texture, { billboard = false, size = 1, gain = 0.6 } = {})
       }`,
     fragmentShader: /* glsl */`
       uniform sampler2D map;
-      uniform float uGain;
+      uniform vec3 uStops[16];
+      uniform vec3 uFrame;
       varying vec2 vUv;
       vec3 ramp(float v) {
-        if (v < ${RAMP_T[1].toFixed(2)}) return mix(${glslColor(RAMP[0])}, ${glslColor(RAMP[1])}, v / ${RAMP_T[1].toFixed(2)});
-        if (v < ${RAMP_T[2].toFixed(2)}) return mix(${glslColor(RAMP[1])}, ${glslColor(RAMP[2])}, (v - ${RAMP_T[1].toFixed(2)}) / ${(RAMP_T[2] - RAMP_T[1]).toFixed(2)});
-        return mix(${glslColor(RAMP[2])}, ${glslColor(RAMP[3])}, (v - ${RAMP_T[2].toFixed(2)}) / ${(1 - RAMP_T[2]).toFixed(2)});
+        float u = clamp(v, 0.0, 1.0) * 15.0;
+        int i = int(min(floor(u), 14.0));
+        return mix(uStops[i], uStops[i + 1], u - float(i));
       }
       void main() {
         // row 0 of the thumbnail is the top row (query 0 / image top)
         float v = texture2D(map, vec2(vUv.x, 1.0 - vUv.y)).r;
         vec2 e = min(vUv, 1.0 - vUv);
         float edge = step(min(e.x, e.y), 0.03);          // thin frame: tiles read as separate specimens
-        gl_FragColor = vec4(mix(ramp(v) * uGain, vec3(0.6), edge * 0.5), 1.0);
+        gl_FragColor = vec4(mix(ramp(v), uFrame, edge), 1.0);
       }`,
   });
 }
@@ -123,14 +129,41 @@ function thumbTexture() {
   return t;
 }
 
-/** Unit pillar: base y=0, top y=1; per-face shade baked into vertex colours (unlit, palette-pure). */
+/** Unit pillar: base y=0, top y=1; per-face shade baked into vertex colours (unlit, flat like bar3). */
 function pillarGeometry() {
   const g = new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0);
-  const shade = [0.62, 0.4, 1.0, 0.4, 0.82, 0.4];   // px nx py ny pz nz
+  const shade = [0.8, 0.6, 1.0, 0.6, 0.9, 0.6];     // px nx py ny pz nz (linear multipliers)
   const col = new Float32Array(g.attributes.position.count * 3);
   for (let f = 0; f < 6; f++) col.fill(shade[f], f * 12, f * 12 + 12);
   g.setAttribute('color', new THREE.BufferAttribute(col, 3));
   return g;
+}
+
+/**
+ * MeshBasicMaterial whose box faces get a hairline edge (constant ~1 px, from screen-space derivatives of
+ * the face uv) in `edge` colour: the MATLAB bar3 look without per-instance line geometry. Faces narrower
+ * than ~8 px fade the edge out so dense fields stay colour, not ink.
+ */
+function edgedMaterial(params, edge) {
+  const m = new THREE.MeshBasicMaterial(params);
+  const uEdge = { value: new THREE.Color(edge) };
+  m.onBeforeCompile = (sh) => {
+    sh.uniforms.uEdge = uEdge;
+    sh.vertexShader = `varying vec2 vEdgeUv;
+${sh.vertexShader.replace('#include <uv_vertex>', '#include <uv_vertex>\n  vEdgeUv = uv;')}`;
+    sh.fragmentShader = `uniform vec3 uEdge;
+varying vec2 vEdgeUv;
+` + sh.fragmentShader.replace('#include <opaque_fragment>', `#include <opaque_fragment>
+      {
+        vec2 fw = max(fwidth(vEdgeUv), vec2(1e-5));
+        vec2 d = min(vEdgeUv, 1.0 - vEdgeUv) / fw;                  // px to the face border
+        float e = 1.0 - smoothstep(0.35, 1.15, min(d.x, d.y));
+        float big = smoothstep(6.0, 14.0, min(1.0 / fw.x, 1.0 / fw.y));   // face size in px
+        gl_FragColor.rgb = mix(gl_FragColor.rgb, uEdge, e * big * 0.85);
+      }`);
+  };
+  m.customProgramCacheKey = () => 'nm-edged';
+  return m;
 }
 
 /** Hollow cage (12 thin bars of a unit cube, base y=0): the dead-unit stub reads as "empty". */
@@ -157,14 +190,19 @@ function cageGeometry(t = 0.16) {
   return g;
 }
 
-function makeTextTexture(lines, colors, px = 44) {
+const MARKERS = ['square', 'circle', 'triangle', 'diamond'];
+
+/** Right-aligned text lines (UI type). `marker` {color, cycle}: a layer-colour key to the left of the
+ *  first line whose shape changes once the categorical palette cycles (spec §2). */
+function makeTextTexture(lines, colors, px = 44, marker = null) {
   const pad = 14, gap = 10;
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d');
-  const fonts = lines.map((_, i) => `${i === 0 ? 500 : 400} ${px}px ${FONT}`);
+  const fonts = lines.map((_, i) => `${i === 0 ? 500 : 400} ${px}px ${UI_FONT}`);
   let w = 0;
   lines.forEach((l, i) => { ctx.font = fonts[i]; w = Math.max(w, ctx.measureText(l).width); });
-  canvas.width = Math.ceil(w) + 2 * pad;
+  const mk = marker ? Math.round(px * 0.62) : 0, mgap = marker ? Math.round(px * 0.4) : 0;
+  canvas.width = Math.ceil(w) + 2 * pad + mk + mgap;
   canvas.height = Math.round(lines.length * px + (lines.length - 1) * gap + 2 * pad);
   ctx.textAlign = 'right';
   ctx.textBaseline = 'middle';
@@ -173,10 +211,23 @@ function makeTextTexture(lines, colors, px = 44) {
     ctx.fillStyle = colors[i];
     ctx.fillText(l, canvas.width - pad, pad + px * (i + 0.5) + gap * i);
   });
+  if (marker) {
+    ctx.font = fonts[0];
+    const cx = canvas.width - pad - ctx.measureText(lines[0]).width - mgap - mk / 2, cy = pad + px * 0.5, r = mk / 2;
+    ctx.fillStyle = marker.color;
+    ctx.beginPath();
+    const shape = MARKERS[marker.cycle % MARKERS.length];
+    if (shape === 'square') ctx.rect(cx - r, cy - r, 2 * r, 2 * r);
+    else if (shape === 'circle') ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    else if (shape === 'triangle') { ctx.moveTo(cx, cy - r); ctx.lineTo(cx + r, cy + r * 0.85); ctx.lineTo(cx - r, cy + r * 0.85); }
+    else { ctx.moveTo(cx, cy - r * 1.15); ctx.lineTo(cx + r, cy); ctx.lineTo(cx, cy + r * 1.15); ctx.lineTo(cx - r, cy); }
+    ctx.closePath();
+    ctx.fill();
+  }
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.minFilter = THREE.LinearFilter;
-  tex.generateMipmaps = false;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;   // minified on screen: mipmaps keep strokes
+  tex.generateMipmaps = true;
   tex.userData = { aspect: canvas.width / canvas.height, capRatio: canvas.height / (px * 0.72), rows: lines.length };
   return tex;
 }
@@ -193,10 +244,10 @@ function screenSprite(tex, px) {
   return s;
 }
 
-const NOTE_TEXT = {
-  nodata: ['NO DATA', CSS.dim], unsupported: ['UNSUPPORTED · NOT RECORDED', CSS.dim],
-  nounits: ['NO UNIT DATA', CSS.dim], unitsTrimmed: ['UNIT DATA NOT RETAINED', CSS.dim],
-  thumbsTrimmed: ['THUMBNAILS NOT RETAINED', CSS.dim], nonfinite: ['NON-FINITE VALUES', CSS.red],
+const NOTE_TEXT = {                           // [text, theme token]
+  nodata: ['No data', 'ink2'], unsupported: ['Unsupported · not recorded', 'ink2'],
+  nounits: ['No unit data', 'ink2'], unitsTrimmed: ['Unit data not retained', 'ink2'],
+  thumbsTrimmed: ['Thumbnails not retained', 'ink2'], nonfinite: ['Non-finite values', 'alert'],
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -210,8 +261,8 @@ class UnitField {
    * k units at positions (x[i], z[i]) with base y0; heights in [hMin, hMax] (inside the outline box).
    * opts.angles: per-unit yaw (ring layouts); opts.fixedH: constant height (embedding cubes).
    */
-  constructor(k, x, z, { y0, hMin, hMax, foot, footZ = foot, angles = null, fixedH = null }) {
-    Object.assign(this, { k, x, z, y0, hMin, hMax, foot, footZ, angles, fixedH });
+  constructor(k, x, z, { y0, hMin, hMax, foot, footZ = foot, angles = null, fixedH = null, pal }) {
+    Object.assign(this, { k, x, z, y0, hMin, hMax, foot, footZ, angles, fixedH, pal });
     this.stubH = Math.min(hMin * 1.6, hMax);
     this.h = new Float32Array(k).fill(hMin);
     this.ht = new Float32Array(k).fill(hMin);
@@ -222,10 +273,10 @@ class UnitField {
       m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       return m;
     };
-    this.pillars = mk(pillarGeometry(), new THREE.MeshBasicMaterial({ vertexColors: true }));
-    this.cages = mk(cageGeometry(), new THREE.MeshBasicMaterial({ color: COL.grey }));
+    this.pillars = mk(pillarGeometry(), edgedMaterial({ vertexColors: true }, pal.edge));
+    this.cages = mk(cageGeometry(), new THREE.MeshBasicMaterial({ color: pal.dead }));
     this.caps = mk(new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0), new THREE.MeshBasicMaterial({ color: 0xffffff }));
-    for (let i = 0; i < k; i++) { this.pillars.setColorAt(i, COL.blue); this.caps.setColorAt(i, COL.red); }
+    for (let i = 0; i < k; i++) { this.pillars.setColorAt(i, VLUT[0]); this.caps.setColorAt(i, pal.alert); }
     // bounds once at the tallest possible extent (picking + culling never recompute them)
     this.state.fill(S_ALIVE); this.h.fill(fixedH ?? hMax); this._write();
     for (const m of [this.pillars, this.cages, this.caps]) { m.computeBoundingSphere(); m.computeBoundingBox(); }
@@ -247,7 +298,7 @@ class UnitField {
       // height = hMin + (hMax - hMin) * unit_act / run max  (fits inside the layer's outline box)
       this.ht[i] = this.fixedH ?? this.hMin + (this.hMax - this.hMin) * a;
       rampColor(_c, a);                                     // colour = same normalised activation
-      if (nonfinite) _c.lerp(COL.red, 0.55);                // layer reported non-finite stats
+      if (nonfinite) _c.lerp(this.pal.alert, 0.55);         // layer reported non-finite stats
       this.pillars.setColorAt(i, _c);
     }
     this.pillars.instanceColor.needsUpdate = true;
@@ -259,8 +310,8 @@ class UnitField {
 
   _caps() {
     for (let i = 0; i < this.k; i++) {
-      if (this.state[i] === S_NAN) this.caps.setColorAt(i, COL.red);
-      else if (this.state[i] === S_DEAD) this.caps.setColorAt(i, COL.capDim);
+      if (this.state[i] === S_NAN) this.caps.setColorAt(i, this.pal.alert);
+      else if (this.state[i] === S_DEAD) this.caps.setColorAt(i, this.pal.capDim);
     }
     this.caps.instanceColor.needsUpdate = true;
   }
@@ -315,8 +366,12 @@ function grid(k, w, d, { cx = 0, cz = 0, cols = Math.ceil(Math.sqrt(k)) } = {}) 
 // glyph factory
 // ------------------------------------------------------------------------------------------------
 
-export function createGlyph(node, box) {
+export function createGlyph(node, box, { index = 0 } = {}) {
   const { w, d, h } = box;
+  const P = palette();
+  const lc = layerColor(index);                // categorical layer colour (+ marker cycle)
+  const layerCol = new THREE.Color(lc.color);
+  const slabMat = () => new THREE.MeshLambertMaterial({ color: layerCol });
   const group = new THREE.Group();
   group.name = `glyph:${node.id}`;
   const pickables = [];
@@ -333,9 +388,9 @@ export function createGlyph(node, box) {
   // outlines: solid (data present) and dashed dim (no data)
   const boxEdges = new THREE.EdgesGeometry(new THREE.BoxGeometry(w, h, d));
   const outline = new THREE.LineSegments(boxEdges,
-    new THREE.LineBasicMaterial({ color: C.white, transparent: true, opacity: 0.25, depthWrite: false }));
+    new THREE.LineBasicMaterial({ color: P.ink, transparent: true, opacity: 0.3, depthWrite: false }));
   const dashed = new THREE.LineSegments(boxEdges.clone(),
-    new THREE.LineDashedMaterial({ color: C.white, transparent: true, opacity: 0.22, dashSize: 0.18, gapSize: 0.14, depthWrite: false }));
+    new THREE.LineDashedMaterial({ color: P.ink2, transparent: true, opacity: 0.6, dashSize: 0.18, gapSize: 0.14, depthWrite: false }));
   dashed.computeLineDistances();
   dashed.visible = false;
   group.add(outline, dashed);
@@ -347,12 +402,12 @@ export function createGlyph(node, box) {
   // label (node.label over node.id) and a note line below it, screen-left of the glyph
   const off = w / 2 + 0.9;
   const lx = -off * 0.7071 - (w / 2) * 0.2929, lz = off * 0.7071 + (d / 2) * 0.2929;
-  const labelTex = makeTextTexture([node.label || node.id, node.id], [CSS.white, CSS.dim]);
-  const label = screenSprite(labelTex, 7.5);
+  const labelTex = makeTextTexture([node.label || node.id, node.id], [P.css.ink, P.css.ink2], 44, lc);
+  const label = screenSprite(labelTex, 8.5);
   label.position.set(lx, 0, lz);
   group.add(label);
   const noteTex = {};
-  const note = screenSprite(makeTextTexture(['·'], [CSS.dim]), 6.5);
+  const note = screenSprite(makeTextTexture(['·'], [P.css.ink2]), 8);
   textures.push(note.material.map);
   note.visible = false;
   group.add(note);
@@ -361,7 +416,7 @@ export function createGlyph(node, box) {
     if (key === noteKey) return;
     noteKey = key;
     if (!key) { note.visible = false; return; }
-    if (!noteTex[key]) { noteTex[key] = makeTextTexture([NOTE_TEXT[key][0]], [NOTE_TEXT[key][1]]); textures.push(noteTex[key]); }
+    if (!noteTex[key]) { noteTex[key] = makeTextTexture([NOTE_TEXT[key][0]], [P.css[NOTE_TEXT[key][1]]]); textures.push(noteTex[key]); }
     const t = noteTex[key];
     note.material.map = t;
     note.userData.aspect = t.userData.aspect;  // AtlasScene reads aspect from userData on every resize
@@ -395,14 +450,14 @@ export function createGlyph(node, box) {
   switch (node.kind) {
     case 'linear':
     case 'conv': {
-      const plate = new THREE.Mesh(new THREE.BoxGeometry(w * 0.99, PLATE, d * 0.99), new THREE.MeshStandardMaterial({ color: 0x05060a, roughness: 0.9 }));
+      const plate = new THREE.Mesh(new THREE.BoxGeometry(w * 0.99, PLATE, d * 0.99), slabMat());
       plate.position.y = base + PLATE / 2;
       group.add(plate);
       const conv = node.kind === 'conv';
       // conv: channel pillars in the back half, feature-map tiles in the front half
       const G = conv ? grid(k, w * 0.94, d * 0.42, { cz: -d * 0.24, cols: Math.min(k, 32) }) : grid(k, w * 0.94, d * 0.94);
       const field = new UnitField(k, G.x, G.z, {
-        y0: base + PLATE, hMin: 0.08, hMax: top - 0.04 - (base + PLATE), foot: G.cell * (conv ? 0.5 : 0.42),
+        y0: base + PLATE, hMin: 0.08, hMax: top - 0.04 - (base + PLATE), foot: G.cell * (conv ? 0.5 : 0.42), pal: P,
       });
       field.meshes.forEach((m) => group.add(m));
       pickables.unshift(field.pillars, field.cages, field.caps);
@@ -415,7 +470,7 @@ export function createGlyph(node, box) {
         for (let i = 0; i < nT; i++) {
           const tex = thumbTexture();
           textures.push(tex);
-          const m = new THREE.Mesh(new THREE.PlaneGeometry(tile, tile), rampMaterial(tex, { gain: 0.5 }));
+          const m = new THREE.Mesh(new THREE.PlaneGeometry(tile, tile), rampMaterial(tex, { frame: P.css.ink2 }));
           m.rotation.x = -Math.PI / 2;
           m.position.set(-w * 0.47 + (w * 0.94 / perRow) * ((i % perRow) + 0.5), base + PLATE + 0.015, d * (0.12 + 0.24 * Math.floor(i / perRow)));
           m.visible = false;
@@ -452,14 +507,14 @@ export function createGlyph(node, box) {
       // collar ring near the bottom of the box; crown of unit ticks rising inside the box
       const R = Math.min(w * 0.46, 4.6);
       const y0 = base + 0.08;
-      const collarMat = new THREE.MeshStandardMaterial({ color: 0x0b0b0b, emissive: COL.white.clone(), emissiveIntensity: 0.2, roughness: 0.4 });
+      const collarMat = new THREE.MeshBasicMaterial({ color: P.ink.clone() });
       const collar = new THREE.Mesh(new THREE.TorusGeometry(R, 0.045, 10, 96), collarMat);
       collar.rotation.x = Math.PI / 2;
       collar.position.y = y0;
       group.add(collar);
       const x = new Float32Array(k), z = new Float32Array(k), ang = new Float32Array(k);
       for (let i = 0; i < k; i++) { const a = (i / k) * Math.PI * 2; x[i] = Math.cos(a) * R; z[i] = Math.sin(a) * R; ang[i] = -a; }
-      const field = new UnitField(k, x, z, { y0, hMin: 0.04, hMax: top - 0.04 - y0, foot: 0.06, footZ: 0.035, angles: ang });
+      const field = new UnitField(k, x, z, { y0, hMin: 0.04, hMax: top - 0.04 - y0, foot: 0.06, footZ: 0.035, angles: ang, pal: P });
       field.meshes.forEach((m) => group.add(m));
       pickables.unshift(field.pillars, field.cages, field.caps);
       deadAlertTarget = field;
@@ -474,12 +529,11 @@ export function createGlyph(node, box) {
         let mean = 0, n = 0;
         for (let i = 0; i < ua.length; i++) if (Number.isFinite(ua[i])) { mean += ua[i]; n++; }
         mean = n ? mean / n : 0;
-        // collar intensity = layer mean |act| relative to its own run max; capped well below the bloom
-        // dominance of the unit data. Tint white -> red with sat_frac (full red at 20 % saturated).
+        // collar contrast = layer mean |act| relative to its own run max (grid tone -> full ink); tinted
+        // towards the alert colour with sat_frac (fully at 20 % saturated)
         const rel = ctx?.meanAbsMax > 0 ? clamp01(mean / ctx.meanAbsMax) : 0;
-        collarMat.emissiveIntensity = 0.05 + 0.4 * rel;
-        collarMat.emissive.copy(COL.white).lerp(COL.red, clamp01((st.sat_frac ?? 0) / 0.2));
-        if (st.nonfinite) collarMat.emissive.copy(COL.red);
+        collarMat.color.copy(P.grid).lerp(P.ink, 0.15 + 0.85 * rel).lerp(P.alert, clamp01((st.sat_frac ?? 0) / 0.2));
+        if (st.nonfinite) collarMat.color.copy(P.alert);
         field.set(ua, ctx?.unitMax ?? 0, !!st.nonfinite, snap);
         setNote(st.nonfinite ? 'nonfinite' : null);
       };
@@ -488,9 +542,9 @@ export function createGlyph(node, box) {
     }
 
     case 'norm': {
-      // translucent white plate (opacity .35); thickness = 0.08 * act_std (clamped [0.25, 4]) -> the
+      // translucent plate in the layer colour (opacity .55); thickness = 0.08 * act_std (clamped [0.25, 4]) -> the
       // output scale the norm produces. Max thickness 0.32 < box height 0.4.
-      const plateMat = new THREE.MeshStandardMaterial({ color: C.white, transparent: true, opacity: 0.35, roughness: 0.3, depthWrite: false });
+      const plateMat = new THREE.MeshLambertMaterial({ color: layerCol.clone(), transparent: true, opacity: 0.55, depthWrite: false });
       const plate = new THREE.Mesh(new THREE.BoxGeometry(w * 0.96, 0.08, d * 0.96), plateMat);
       group.add(plate);
       let sy = 1, syT = 1;
@@ -502,7 +556,7 @@ export function createGlyph(node, box) {
         if (nd) return;
         syT = Math.min(4, Math.max(0.25, st.act_std));
         if (snap) { sy = syT; plate.scale.y = sy; }
-        plateMat.color.copy(st.nonfinite ? COL.red : COL.white);
+        plateMat.color.copy(st.nonfinite ? P.alert : layerCol);
         setNote(st.nonfinite ? 'nonfinite' : null);
       };
       break;
@@ -518,8 +572,8 @@ export function createGlyph(node, box) {
       for (let i = 0; i <= 96; i++) { const a = (i / 96) * Math.PI * 2; ringPts.push(Math.cos(a) * R, ringY, Math.sin(a) * R); }
       const ringG = new THREE.BufferGeometry();
       ringG.setAttribute('position', new THREE.Float32BufferAttribute(ringPts, 3));
-      parts.add(new THREE.Line(ringG, new THREE.LineBasicMaterial({ color: C.white, transparent: true, opacity: 0.35 })));
-      const hub = new THREE.Mesh(new THREE.OctahedronGeometry(0.14), new THREE.MeshBasicMaterial({ color: C.white }));
+      parts.add(new THREE.Line(ringG, new THREE.LineBasicMaterial({ color: P.ink2, transparent: true, opacity: 0.7 })));
+      const hub = new THREE.Mesh(new THREE.OctahedronGeometry(0.14), new THREE.MeshBasicMaterial({ color: P.ink }));
       hub.position.y = ringY;
       parts.add(hub);
 
@@ -529,7 +583,7 @@ export function createGlyph(node, box) {
       const thrPos = new Float32Array(H * T * 6);
       const thrCol = new Float32Array(H * T * 6);
       // constant sphere material: sharpness is encoded by radius only (no brightness channel)
-      const sMat = new THREE.MeshStandardMaterial({ color: 0x050505, emissive: COL.yellow.clone(), emissiveIntensity: 0.32, roughness: 0.35 });
+      const sMat = slabMat();
       const tileSize = Math.min(0.62, (2 * Math.PI * R) / H * 0.36);
       for (let hI = 0; hI < H; hI++) {
         const a = (hI / H) * Math.PI * 2 + Math.PI / 4;
@@ -542,7 +596,7 @@ export function createGlyph(node, box) {
         // pattern tile: the head's 16x16 attention map (rows = queries), billboarded above the head
         const tex = thumbTexture();
         textures.push(tex);
-        const tileM = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), rampMaterial(tex, { billboard: true, size: tileSize, gain: 0.7 }));
+        const tileM = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), rampMaterial(tex, { billboard: true, size: tileSize, frame: P.css.ink2 }));
         tileM.position.set(hx, top - tileSize / 2 - 0.05, hz);
         tileM.visible = false;
         tileM.frustumCulled = false;
@@ -552,7 +606,7 @@ export function createGlyph(node, box) {
         [['diag', 0.25], ['prev', 0.42], ['first', 0.6]].forEach(([key, lift]) => {
           const curve = new THREE.QuadraticBezierCurve3(new THREE.Vector3(hx, ringY, hz),
             new THREE.Vector3(hx * 0.5, ringY + lift, hz * 0.5), new THREE.Vector3(0, ringY, 0));
-          const mat = new THREE.LineBasicMaterial({ color: C.yellow, transparent: true, opacity: 0.1, depthWrite: false });
+          const mat = new THREE.LineBasicMaterial({ color: P.accent, transparent: true, opacity: 0.1, depthWrite: false });
           parts.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(curve.getPoints(28)), mat));
           arcs.push({ key, mat });
         });
@@ -562,9 +616,9 @@ export function createGlyph(node, box) {
           const o = (hI * T + t) * 6;
           thrPos[o] = tx; thrPos[o + 1] = ringY; thrPos[o + 2] = tz;
           thrPos[o + 3] = tx; thrPos[o + 4] = ringY - 0.1; thrPos[o + 5] = tz;
-          const cc = t % 2 ? COL.yellow : COL.red;
+          const cc = P.ink2, cb = P.bg;           // ink2 at the head, fading into the background below
           thrCol[o] = cc.r; thrCol[o + 1] = cc.g; thrCol[o + 2] = cc.b;
-          thrCol[o + 3] = cc.r * 0.15; thrCol[o + 4] = cc.g * 0.15; thrCol[o + 5] = cc.b * 0.15;
+          thrCol[o + 3] = cc.r + (cb.r - cc.r) * 0.8; thrCol[o + 4] = cc.g + (cb.g - cc.g) * 0.8; thrCol[o + 5] = cc.b + (cb.b - cc.b) * 0.8;
         }
         heads.push({ sphere, tileM, tex, arcs, r: 0.12, rT: 0.12, len: 0.1, lenT: 0.1, valid: false });
       }
@@ -628,15 +682,14 @@ export function createGlyph(node, box) {
     }
 
     case 'embedding': {
-      // dark-blue plate + lattice of cubes; cube colour = unit_act / run max (constant cube size)
-      const plate = new THREE.Mesh(new THREE.BoxGeometry(w * 0.99, 0.08, d * 0.99),
-        new THREE.MeshStandardMaterial({ color: COL.deepBlue, emissive: COL.deepBlue, emissiveIntensity: 0.6, roughness: 0.8 }));
+      // slab in the layer colour + lattice of cubes; cube colour = unit_act / run max (constant cube size)
+      const plate = new THREE.Mesh(new THREE.BoxGeometry(w * 0.99, 0.08, d * 0.99), slabMat());
       plate.position.y = base + 0.04;
       group.add(plate);
       const n = Math.min(k, 128);
       const G = grid(n, w * 0.9, d * 0.9);
       const size = Math.min(G.cell * 0.48, top - 0.04 - (base + 0.08));
-      const field = new UnitField(n, G.x, G.z, { y0: base + 0.08, hMin: size, hMax: size, foot: size, fixedH: size });
+      const field = new UnitField(n, G.x, G.z, { y0: base + 0.08, hMin: size, hMax: size, foot: size, fixedH: size, pal: P });
       field.meshes.forEach((m) => group.add(m));
       pickables.unshift(field.pillars, field.cages, field.caps);
       deadAlertTarget = field;
@@ -656,7 +709,7 @@ export function createGlyph(node, box) {
       // pool / other: wireframe box; no per-unit statistics are drawn for these kinds
       const inner = new THREE.LineSegments(
         new THREE.WireframeGeometry(new THREE.BoxGeometry(w * 0.7, h * 0.7, d * 0.7, 2, 1, 2)),
-        new THREE.LineBasicMaterial({ color: node.kind === 'pool' ? C.white : C.grey, transparent: true, opacity: 0.35 }));
+        new THREE.LineBasicMaterial({ color: node.kind === 'pool' ? P.ink : P.ink2, transparent: true, opacity: 0.35 }));
       group.add(inner);
       update = (st) => {
         const nd = unsupported ? 'unsupported' : !st ? 'nodata' : null;
@@ -675,7 +728,7 @@ export function createGlyph(node, box) {
     const om = outline.material, dm = dashed.material;
     if (on) {
       saved.oc.copy(om.color); saved.oo = om.opacity; saved.dc.copy(dm.color); saved.do = dm.opacity;
-      om.color.copy(COL.white); om.opacity = 0.3; dm.color.copy(COL.white); dm.opacity = 0.3;
+      om.color.copy(P.ink); om.opacity = 0.4; dm.color.copy(P.ink2); dm.opacity = 0.6;
     } else {
       om.color.copy(saved.oc); om.opacity = saved.oo; dm.color.copy(saved.dc); dm.opacity = saved.do;
     }
@@ -683,12 +736,10 @@ export function createGlyph(node, box) {
   const restyle = () => {
     if (alert) return;                          // tick() drives the alert pulse
     const m = outline.material;
-    // outline luminance stays under the bloom threshold (scene.js BLOOM): a glowing selection box would
-    // haze the whole view yellow; at 0.6 opacity the yellow still reads as the selection colour
-    m.color.set(selected ? C.yellow : C.white);
-    m.opacity = selected ? 0.6 : hover ? 0.5 : 0.25;
-    dashed.material.color.set(selected ? C.yellow : C.white);
-    dashed.material.opacity = selected ? 0.6 : hover ? 0.45 : 0.22;
+    m.color.copy(selected ? P.accent : P.ink);
+    m.opacity = selected ? 1 : hover ? 0.75 : 0.3;
+    dashed.material.color.copy(selected ? P.accent : P.ink2);
+    dashed.material.opacity = selected ? 1 : hover ? 0.85 : 0.6;
   };
 
   return {
@@ -710,8 +761,8 @@ export function createGlyph(node, box) {
       for (let i = 0; i < ticks.length; i++) ticks[i](dt, t);
       if (alert) {
         const a = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(t * 6.0));
-        outline.material.color.copy(COL.red); outline.material.opacity = a;
-        dashed.material.color.copy(COL.red); dashed.material.opacity = a;
+        outline.material.color.copy(P.alert); outline.material.opacity = a;
+        dashed.material.color.copy(P.alert); dashed.material.opacity = a;
       }
     },
     dispose() {
