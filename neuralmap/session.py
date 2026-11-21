@@ -266,6 +266,8 @@ class Session:
                  ("stopping background writer", self._stop_worker),
                  ("removing hooks", self.adapter.close),
                  ("closing recorder", self.recorder.close)]
+        if self.source is not None:
+            steps.append(("marking the run finished", self.source.finish))
         if self.server is not None and not keep_serving:
             steps.append(("stopping atlas server", self.server.stop))
         for what, fn in steps:

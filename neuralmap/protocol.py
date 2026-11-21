@@ -9,7 +9,8 @@ from dataclasses import dataclass, field
 import numpy as np
 
 KINDS = ("linear", "conv", "attention", "embedding", "norm", "activation", "pool", "other")
-ALERT_KINDS = ("dead", "saturated", "vanishing_grad", "exploding_grad", "stalled", "loss_spike")
+ALERT_KINDS = ("dead", "saturated", "vanishing_grad", "exploding_grad", "stalled", "loss_spike",
+               "nonfinite_loss")
 
 
 @dataclass
@@ -54,7 +55,7 @@ class LayerStats:
     grad_norm: float | None = None
     weight_norm: float | None = None
     update_ratio: float | None = None
-    nonfinite: bool = False
+    nonfinite: bool = False  # NaN/inf in the activations or the parameter gradients
     feature_maps: list[str] | None = None  # base64 16x16 uint8, <=8
     attn: dict | None = None  # {"patterns","entropy","diag","prev","first"}
 

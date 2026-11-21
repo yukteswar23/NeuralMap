@@ -46,3 +46,17 @@ def test_report_single_frame_and_null_grads(tmp_path):
     files = generate_report(d, d / "r2")
     assert "grad_norm_heatmap.png" not in {f.name for f in files}
     assert "grad_norm_heatmap" not in (d / "r2" / "atlas.md").read_text(encoding="utf-8")
+
+
+def test_atlas_md_marks_head_roles_as_hypotheses(tmp_path):
+    import json
+    d = synth_run(tmp_path / "s", steps=20, every=10)
+    roles = {"blocks.0.attn": {"role": "attention: x", "evidence": "e", "hypothesis": True,
+                               "heads": [{"head": 0, "role": "previous-token head", "evidence": "prev=0.81",
+                                          "hypothesis": True},
+                                         {"head": 1, "role": "legacy head", "evidence": "e"}]}}
+    (d / "roles.json").write_text(json.dumps(roles), encoding="utf-8")
+    generate_report(d)
+    md = (d / "report" / "atlas.md").read_text(encoding="utf-8")
+    rows = [l for l in md.splitlines() if "[head " in l]
+    assert len(rows) == 2 and all(r.rstrip(" |").endswith("yes") for r in rows)

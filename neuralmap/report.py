@@ -240,7 +240,8 @@ def _write_atlas(path, meta, graph, frames, roles, figures) -> None:
                      r.get("role", "–"), r.get("evidence", "–"), "yes" if r.get("hypothesis") else "no"])
         for h in r.get("heads", []):
             rows.append([f"{n.id}[head {h.get('head')}]", "head", "–", "–", "–", "–",
-                         h.get("role", "–"), h.get("evidence", "–"), "no"])
+                         h.get("role", "–"), h.get("evidence", "–"),
+                         "yes" if h.get("hypothesis", True) else "no"])
     L += _table(["id", "kind", "units", "final dead %", "grad norm", "update ratio", "role", "evidence",
                  "hypothesis"], rows)
     if not rows:

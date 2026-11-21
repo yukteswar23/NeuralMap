@@ -352,3 +352,47 @@ def test_histogram_rerange_when_activations_grow(tmp_path):
     assert edges[3][-1] > 10 * edges[2][-1]           # re-ranged on the next sampled step
     last = next(iter(fr[-1]["layers"].values()))
     assert last["act_hist"][-1] <= 0.01 * sum(last["act_hist"])
+
+
+# --- final review fixes: non-finite gradients ---
+
+def _frame0(path):
+    return RunReader(path).get_frames()[0]
+
+
+def test_inf_loss_backward_records_nonfinite_grads_and_alerts(tmp_path):
+    m = Net(); s = neuralmap.watch(m, every=1, run_dir=tmp_path / "inf", serve=False)
+    loss = m(torch.randn(4, 1, 8, 8)).sum() * float("inf")      # overflows to inf
+    loss.backward()
+    s.step(loss=loss); s.close()
+    fr = _frame0(tmp_path / "inf")
+    fc = fr["layers"]["fc"]
+    assert fc["grad_norm"] is None and fc["nonfinite"] is True
+    kinds = {(a["layer"], a["kind"]) for a in fr["alerts"]}
+    assert ("fc", "exploding_grad") in kinds and (None, "nonfinite_loss") in kinds
+
+
+def test_inf_param_grad_is_not_masked_by_hook_sum(tmp_path):
+    m = Net(); s = neuralmap.watch(m, every=1, run_dir=tmp_path / "pg", serve=False)
+    m(torch.randn(4, 1, 8, 8)).pow(2).mean().backward()
+    for p in m.fc.parameters():
+        p.grad.fill_(float("inf"))                               # blown up after backward
+    s.step(loss=1.0); s.close()
+    fr = _frame0(tmp_path / "pg")
+    assert fr["layers"]["fc"]["grad_norm"] is None and fr["layers"]["fc"]["nonfinite"] is True
+    assert ("fc", "exploding_grad") in {(a["layer"], a["kind"]) for a in fr["alerts"]}
+    assert fr["layers"]["c"]["nonfinite"] is False               # finite layers unaffected
+
+
+def test_meta_reports_not_live_after_close_keep_serving(tmp_path):
+    import urllib.request
+    m = Net(); s = neuralmap.watch(m, every=1, run_dir=tmp_path / "ks", port=0)
+    meta = lambda: json.loads(urllib.request.urlopen(f"http://127.0.0.1:{s.server.port}/api/meta", timeout=5).read())
+    try:
+        assert meta()["live"] is True
+        opt = torch.optim.SGD(m.parameters(), lr=0.1)
+        opt.zero_grad(); m(torch.randn(2, 1, 8, 8)).sum().backward(); opt.step(); s.step(loss=1.0)
+        s.close(keep_serving=True)
+        assert meta()["live"] is False             # training is over: the atlas is now a replay
+    finally:
+        s.server.stop()

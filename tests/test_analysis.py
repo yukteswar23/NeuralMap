@@ -183,3 +183,22 @@ def test_no_loss_spike_on_noise_near_zero_loss():
         an.update(frame(i, loss=4e-6 + 1e-8 * (i % 2)))
     assert not any(a.kind == "loss_spike" for a in an.update(frame(25, loss=9e-6)))
     assert any(a.kind == "loss_spike" for a in an.update(frame(26, loss=0.5)))
+
+
+# --- final review fixes ---
+
+def test_nonfinite_loss_raises_model_alert():
+    an = Analyzer(G)
+    al = an.update(frame(0, loss=float("inf")))
+    assert [(a.layer, a.kind) for a in al] == [(None, "nonfinite_loss")]
+    assert "non-finite" in al[0].message
+    assert an.update(frame(1, loss=float("nan"))) == []          # still active: not repeated
+    an.update(frame(2, loss=1.0))                                 # recovers
+    assert [a.kind for a in an.update(frame(3, loss=float("nan")))] == ["nonfinite_loss"]
+
+
+def test_head_roles_are_hypotheses():
+    an = Analyzer(G)
+    an.update(frame(0))
+    heads = an.roles()["att"]["heads"]
+    assert heads and all(h["hypothesis"] is True for h in heads)

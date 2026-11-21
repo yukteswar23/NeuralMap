@@ -47,3 +47,33 @@ def test_synth_attention_entropy_normalised(tmp_path):
                 assert all(0.0 <= e <= 1.0 for e in st["attn"]["entropy"])
                 for k in ("diag", "prev", "first"):
                     assert all(0.0 <= v <= 1.0 for v in st["attn"][k])
+
+
+def test_synth_roles_and_alerts_come_from_the_analyzer(tmp_path):
+    """synth runs its frames through the real Analyzer: same role shape, names and thresholds as a run."""
+    import subprocess, sys
+    from neuralmap.analysis import Analyzer
+    from neuralmap.synth import DEAD_LAYER, VANISH_LAYER
+    rd = synth_run(tmp_path / "run", steps=400, every=10)
+    g = graph_from_dict(json.loads((rd / "graph.json").read_text()))
+    frames = [frame_from_dict(json.loads(l)) for l in (rd / "frames.ndjson").read_text().splitlines()]
+    roles = json.loads((rd / "roles.json").read_text())
+    written = [(f.step, a.layer, a.kind) for f in frames for a in f.alerts]
+    an = Analyzer(g)
+    replayed = []
+    for f in frames:
+        f.alerts = []
+        replayed += [(f.step, a.layer, a.kind) for a in an.update(f)]
+    assert written == replayed
+    assert json.loads(json.dumps(an.roles())) == roles
+    kinds = {(layer, kind) for _, layer, kind in written}
+    assert (DEAD_LAYER, "dead") in kinds and (VANISH_LAYER, "vanishing_grad") in kinds
+    assert roles[DEAD_LAYER]["role"] == "dead layer" and roles[VANISH_LAYER]["role"] == "gradient bottleneck"
+    assert all(isinstance(r["hypothesis"], bool) for r in roles.values())
+    heads = [h for r in roles.values() for h in r.get("heads", [])]
+    assert heads and all(h["hypothesis"] is True and h["role"].endswith(" head") for h in heads)
+    first = {kind: step for step, layer, kind in reversed(written) if layer in (DEAD_LAYER, VANISH_LAYER)}
+    assert 200 < first["dead"] < 400 and 100 < first["vanishing_grad"] < 400   # they appear mid-run
+    out = subprocess.run([sys.executable, "-c", "import sys, neuralmap.synth; print('torch' in sys.modules)"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    assert out == "False"

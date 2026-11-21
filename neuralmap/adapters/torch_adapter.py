@@ -454,15 +454,16 @@ class TorchAdapter:
     # ---- collection ----------------------------------------------------------------------
     @staticmethod
     def _norm_row(params, hook_sq) -> torch.Tensor:
-        """Device tensor [||W||^2, ||p.grad||^2, hook-summed ||g||^2] with NaN when missing."""
+        """Device tensor [||W||^2, ||p.grad||^2, hook-summed ||g||^2]; -1 marks a missing value
+        (a sum of squares is never negative), so NaN/inf always mean non-finite data."""
         f32 = torch.float32
         w_sq = torch.stack([torch.linalg.vector_norm(p.detach(), dtype=f32) for p in params]).pow(2).sum()
         dev = w_sq.device
-        nan = torch.full((), float("nan"), device=dev)
+        missing = torch.full((), -1.0, device=dev)
         grads = [_grad_values(p.grad.detach()) for p in params if p.grad is not None]
         g_sq = (torch.stack([torch.linalg.vector_norm(g, dtype=f32).to(dev) for g in grads]).pow(2).sum()
-                if grads else nan)
-        return torch.stack([w_sq, g_sq, nan if hook_sq is None else hook_sq.to(dev)])
+                if grads else missing)
+        return torch.stack([w_sq, g_sq, missing if hook_sq is None else hook_sq.to(dev)])
 
     def _start_snapshot(self, name: str, params, events: list) -> _Snapshot | None:
         """Start a non-blocking copy of the layer's weights (subsampled when large) into a host
@@ -555,10 +556,14 @@ class TorchAdapter:
                     w_sq, g_sq, h_sq = host[e["row"]].tolist()
                     st.weight_norm = math.sqrt(w_sq) if math.isfinite(w_sq) else None
                     if backward:
-                        # p.grad missing, or zeroed before collect(): fall back to the hook sum
-                        if not math.isfinite(g_sq) or (g_sq == 0 and math.isfinite(h_sq) and h_sq > 0):
+                        # p.grad missing, or zeroed before collect(): fall back to the hook sum. A
+                        # non-finite p.grad is kept: it is the blow-up, not a reason to look elsewhere.
+                        if g_sq < 0 or (g_sq == 0 and (h_sq > 0 or math.isnan(h_sq))):
                             g_sq = h_sq
-                        st.grad_norm = math.sqrt(g_sq) if math.isfinite(g_sq) else None
+                        if math.isfinite(g_sq) and g_sq >= 0:
+                            st.grad_norm = math.sqrt(g_sq)
+                        elif not math.isfinite(g_sq):
+                            st.grad_norm, st.nonfinite = None, True
                     snap = self._start_snapshot(name, self._params[name], events)
                     if snap is not None:
                         jobs.append((st, snap, now, backward))

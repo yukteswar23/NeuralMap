@@ -123,3 +123,24 @@ def test_publish_nan_and_unserialisable_never_raise_and_stop_is_prompt():
         t = time.time(); s.stop(); dt = time.time() - t
         r.close()
     assert dt < 2
+
+
+def test_tokenless_server_rejects_non_loopback_host_header():
+    """DNS-rebinding defence: a page on evil.example rebound to 127.0.0.1 sends Host: evil.example."""
+    s = AtlasServer(MemorySource(), port=0); s.start()
+    try:
+        url = f"http://127.0.0.1:{s.port}/api/meta"
+        for host in ("evil.example", f"evil.example:{s.port}", "127.0.0.1.evil.example", "localhost.evil:80"):
+            assert status(url, {"Host": host})[0] == 403, host
+            assert status(f"http://127.0.0.1:{s.port}/", {"Host": host})[0] == 403, host
+        for host in ("127.0.0.1", f"127.0.0.1:{s.port}", "localhost", f"LOCALHOST:{s.port}", "[::1]", f"[::1]:{s.port}"):
+            assert status(url, {"Host": host})[0] == 200, host
+    finally: s.stop()
+
+
+def test_token_server_accepts_any_host_with_token():
+    s = AtlasServer(MemorySource(), port=0, token="tok"); s.start()
+    try:
+        url = f"http://127.0.0.1:{s.port}/api/meta?token=tok"
+        assert status(url, {"Host": "myworkstation.lan:7070"})[0] == 200
+    finally: s.stop()

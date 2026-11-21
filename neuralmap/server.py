@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import queue
+import re
 import socket
 import threading
 import time
@@ -30,6 +31,8 @@ _TYPES = {
 _QUIET_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)
 _BIND_RETRY = {errno.EADDRINUSE, errno.EACCES, 10048, 10013}
 _COOKIE = "nm_token"
+# Host headers a tokenless (loopback) server answers; anything else is refused (DNS rebinding).
+_LOOPBACK_HOST = re.compile(r"(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?", re.IGNORECASE)
 _PING_EVERY = 15.0
 
 
@@ -48,6 +51,10 @@ class MemorySource:
         self._frames: list[dict] = []
         self._topk: dict = {}
         self._roles: dict = {}
+
+    def finish(self) -> None:
+        """Training is over: /api/meta and the SSE hello report live=false from now on."""
+        self.live = False
 
     def set_graph(self, g: dict) -> None:
         with self._lock:
@@ -152,7 +159,8 @@ class _Handler(BaseHTTPRequestHandler):
     def _authorized(self, qs) -> bool:
         tok = self.atlas.token
         if tok is None:
-            return True
+            # no token means a loopback bind; a rebound hostname still reaches it, so check Host
+            return _LOOPBACK_HOST.fullmatch(self.headers.get("Host", "").strip()) is not None
         want = tok.encode()
         q = qs.get("token", [None])[0]
         if q is not None and hmac.compare_digest(q.encode(), want):

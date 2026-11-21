@@ -1,6 +1,10 @@
 """Analysis engine: alerts (measured facts), role labels (with evidence) and top-k activating inputs.
 
 Measured facts carry hypothesis=False; heuristic interpretations carry hypothesis=True.
+
+Non-finite activations or gradients raise exploding_grad and a non-finite loss raises nonfinite_loss.
+With mixed precision, a GradScaler overflow step (skipped by the scaler) trips them too when it is
+the sampled step.
 """
 from __future__ import annotations
 
@@ -80,6 +84,8 @@ class Analyzer:
                       f"{lid}: weights stalled (update ratio {_fmt(u)})",
                       {"update_ratio": u}, out)
         loss = frame.loss
+        self._set(frame.step, None, "nonfinite_loss", loss is not None and not math.isfinite(loss),
+                  f"loss is non-finite ({loss})", {"loss": str(loss)}, out)
         if _finite(loss):
             spike, ev = False, {}
             if len(self._losses) >= 10:
@@ -117,7 +123,7 @@ class Analyzer:
         else:
             role = "mixed head"
             ev = f"prev={prev:.2f}, diag={diag:.2f}, first={first:.2f}, {e}"
-        return {"head": h, "role": role, "evidence": ev}
+        return {"head": h, "role": role, "evidence": ev, "hypothesis": True}
 
     def roles(self) -> dict[str, dict]:
         out: dict[str, dict] = {}

@@ -1,4 +1,8 @@
-"""Torch-free synthetic run generator: a dev fixture for the web UI and tests."""
+"""Torch-free synthetic run generator: a dev fixture for the web UI and tests.
+
+Frames are made up; alerts and roles are not: every frame goes through the real Analyzer, so the run
+has the same alert/role shape, names and thresholds as a recorded one. The story: blocks.0.mlp.fc1
+dies after step 200 and the embedding's gradient decays below 1/1000 of the median mid-run."""
 from __future__ import annotations
 
 import json
@@ -7,8 +11,8 @@ from pathlib import Path
 
 import numpy as np
 
-from .protocol import (Alert, Edge, Frame, Graph, LayerNode, LayerStats,
-                       encode_u8_16x16, to_dict)
+from .analysis import Analyzer
+from .protocol import Edge, Frame, Graph, LayerNode, LayerStats, encode_u8_16x16, to_dict
 
 D_MODEL, N_HEADS, D_MLP, VOCAB, SEQ, N_BLOCKS = 64, 4, 256, 65, 32, 2
 MAX_SAMPLED = 128
@@ -82,42 +86,6 @@ def _hist(rng, mean, std, kind) -> tuple[list[int], list[float]]:
     return counts.astype(int).tolist(), edges.tolist()
 
 
-def _roles(graph: Graph) -> dict:
-    roles = {}
-    for n in graph.nodes:
-        if n.kind == "attention":
-            roles[n.id] = {
-                "role": "mixes information across token positions",
-                "evidence": "Heads show distinct positional patterns (diagonal, previous-token, first-token, uniform).",
-                "hypothesis": "Specialised heads route local context and act as attention sinks.",
-                "heads": [
-                    {"head": 0, "role": "self-attention head", "evidence": "Mass concentrated on the diagonal."},
-                    {"head": 1, "role": "previous-token head", "evidence": "Most attention mass on position i-1."},
-                    {"head": 2, "role": "attention sink head", "evidence": "Most attention mass on the first token."},
-                    {"head": 3, "role": "bag-of-words head", "evidence": "Near-uniform attention over the causal window."},
-                ]}
-        elif n.kind == "embedding":
-            roles[n.id] = {"role": "token identity encoder", "evidence": "Maps each of 65 characters to a 64-d vector.",
-                           "hypothesis": "Vowels and consonants cluster in embedding space."}
-        elif n.kind == "norm":
-            roles[n.id] = {"role": "scale stabiliser", "evidence": "Output std stays near 1 across training.",
-                           "hypothesis": "Keeps residual-stream magnitude controlled."}
-        elif n.kind == "activation":
-            roles[n.id] = {"role": "feature gating", "evidence": "Sparse positive activations after GELU.",
-                           "hypothesis": "Units act as sparse feature detectors."}
-        elif n.id == DEAD_LAYER:
-            roles[n.id] = {"role": "feature expansion (partly dead)",
-                           "evidence": "Dead-unit fraction climbs to ~0.8 after step 200.",
-                           "hypothesis": "A high learning rate pushed units into the negative regime."}
-        elif n.id == "head":
-            roles[n.id] = {"role": "next-character classifier", "evidence": "Projects residual stream to 65 logits.",
-                           "hypothesis": "Reads out character-frequency and bigram features."}
-        else:
-            roles[n.id] = {"role": "feature mixing", "evidence": "Dense projection with moderate weight norm.",
-                           "hypothesis": "Writes learned features back into the residual stream."}
-    return roles
-
-
 def _topk(graph: Graph, rng, steps: int) -> dict:
     out = {}
     for n in graph.nodes:
@@ -144,11 +112,12 @@ def synth_run(run_dir: Path, steps: int = 400, every: int = 10, seed: int = 0) -
     meta = {"name": "synthetic", "model": graph.model_name, "every": every, "steps": steps,
             "seed": seed, "framework": "synthetic", "started": datetime.now().isoformat(timespec="seconds")}
 
-    frames, vanish_fired, dead_fired = [], False, False
+    analyzer = Analyzer(graph)
+    frames = []
     for step in range(every, steps + 1, every):
         prog = step / steps
         loss = 4.2 * np.exp(-step / (0.25 * steps)) + 1.3 + rng.normal(0, 0.03)
-        layers, alerts = {}, []
+        layers = {}
         for n in graph.nodes:
             dead = 0.02 + 0.01 * rng.random()
             if n.id == DEAD_LAYER and step > 200:
@@ -166,20 +135,13 @@ def synth_run(run_dir: Path, steps: int = 400, every: int = 10, seed: int = 0) -
                 st.grad_norm = float(base * (1 + 0.1 * rng.normal()))
                 st.weight_norm = float(8.0 * (1 + 0.5 * prog) + 0.1 * rng.normal())
                 st.update_ratio = float(max(1e-5, 2e-3 * np.exp(-step / 200) * (1 + 0.2 * rng.normal())))
-                if n.id == VANISH_LAYER and not vanish_fired and st.grad_norm < 1e-3:
-                    vanish_fired = True
-                    alerts.append(Alert(step, n.id, "vanishing_grad",
-                                        f"{n.id}: gradient norm collapsed to {st.grad_norm:.1e}",
-                                        {"grad_norm": st.grad_norm, "threshold": 1e-3}))
-            if n.id == DEAD_LAYER and dead > 0.5 and not dead_fired:
-                dead_fired = True
-                alerts.append(Alert(step, n.id, "dead", f"{n.id}: {dead:.0%} of units are dead",
-                                    {"dead_frac": float(dead)}))
             if n.kind == "attention":
                 sharp = min(1.0, prog * 1.5)
                 st.attn = _attn_stats([_attn_pattern(HEAD_KINDS[h % 4], sharp, rng) for h in range(n.n_units)])
             layers[n.id] = st
-        frames.append(Frame(step=step, t=float(step * 0.05), loss=float(loss), layers=layers, alerts=alerts))
+        frame = Frame(step=step, t=float(step * 0.05), loss=float(loss), layers=layers)
+        analyzer.update(frame)  # appends the frame's alerts
+        frames.append(frame)
 
     (run_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     (run_dir / "graph.json").write_text(json.dumps(to_dict(graph)), encoding="utf-8")
@@ -187,5 +149,5 @@ def synth_run(run_dir: Path, steps: int = 400, every: int = 10, seed: int = 0) -
         for f in frames:
             fh.write(json.dumps(to_dict(f), allow_nan=False) + "\n")
     (run_dir / "topk.json").write_text(json.dumps(_topk(graph, rng, steps)), encoding="utf-8")
-    (run_dir / "roles.json").write_text(json.dumps(_roles(graph), indent=2), encoding="utf-8")
+    (run_dir / "roles.json").write_text(json.dumps(analyzer.roles(), indent=2), encoding="utf-8")
     return run_dir
