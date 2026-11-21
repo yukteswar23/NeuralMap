@@ -56,7 +56,7 @@ const frames = parseNdjson(readFileSync({json.dumps(str(run / "frames.ndjson"))}
 const L = computeLayout(graph);
 const ys = L.order.map((id) => L.get(id).y);
 const out = {{
-  n: L.size, spacing: ys.every((y, i) => i === 0 || Math.abs(ys[i - 1] - y - SPACING) < 1e-9),
+  n: L.size, spacing: ys.every((y, i) => i === 0 || ys[i - 1] - y >= SPACING - 1e-9),   // >= base gap (wide layers get more)
   top: L.order[0], widths: [...L.values()].every((b) => b.w >= 2 && b.w <= 10),
   // wide kinds get a larger footprint than a non-wide layer with the same unit count
   attnWider: L.get('blocks.0.attn').w > footprint({{ kind: 'linear', n_units: 4 }}) && L.get('blocks.0.attn').w >= 6,
