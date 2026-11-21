@@ -21,6 +21,9 @@ def test_index_and_importmap():
     assert 'href="./src/style.css"' in html and (WEB / "src" / "style.css").is_file()
     for mod in ("hud.js", "timeline.js", "inspector.js", "charts.js", "series.js"):
         assert (WEB / "src" / mod).is_file(), mod
+    sim = (WEB / "simulation.html").read_text(encoding="utf-8")
+    assert 'src="./src/simulation-main.js"' in sim and 'href="./src/simulation.css"' in sim
+    assert 'id="open-simulation"' in html
 
 def test_all_relative_imports_resolve():
     for js in (WEB / "src").rglob("*.js"):

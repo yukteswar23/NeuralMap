@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NeuralMap · Signal Laboratory</title>
+<link rel="icon" href="data:,">
+<script type="importmap">
+{"imports":{"three":"./vendor/three.module.js","three/addons/":"./vendor/addons/"}}
+</script>
+<link rel="stylesheet" href="./vendor/katex/katex.min.css">
+<link rel="stylesheet" href="./src/style.css">
+<link rel="stylesheet" href="./src/simulation.css">
+</head>
+<body class="signal-window">
+  <canvas id="atlas" tabindex="0"></canvas>
+  <header class="sl-title"><span>NeuralMap / experimental view</span><strong>Signal Laboratory</strong><small>Measured-frame carrier simulation</small></header>
+  <aside id="signal-lab"></aside>
+  <div id="sim-status">Loading recorded signals…</div>
+  <div id="timeline"></div>
+  <script type="module" src="./src/simulation-main.js"></script>
+</body>
+</html>

@@ -98,6 +98,13 @@ async function main() {
   };
   window.neuralmap.setView = setView;
   $('tabs').addEventListener('click', (e) => { const b = e.target.closest('[data-view]'); if (b) setView(b.dataset.view); });
+  $('open-simulation').addEventListener('click', () => {
+    const url = new URL('./simulation.html', location.href);
+    for (const key of ['token', 'run', 'theme']) if (params.has(key)) url.searchParams.set(key, params.get(key));
+    const step = store.current()?.step;
+    if (Number.isFinite(step)) url.searchParams.set('step', String(step));
+    window.open(url, '_blank', 'popup=yes,width=1440,height=900,noopener');
+  });
   /** Training step the atlas shows: the timeline cursor, else the newest census. */
   const atlasStep = () => store.current()?.step ?? census.latest?.step ?? 0;
 

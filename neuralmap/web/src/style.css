@@ -289,6 +289,10 @@ body.view-atlas #atlas, body.view-atlas #inspector, body.view-atlas #pip, body.v
 body.view-atlas.inspecting { --canvas-r: 0px; }
 body.view-atlas #hud .enc, body.view-atlas #hud .legend { display: none; }
 
+#open-simulation { position: fixed; z-index: 4; top: 14px; right: 18px; padding: 5px 10px; color: var(--ink-2); background: var(--bg);
+                   border: 1px solid var(--grid); border-radius: 3px; font-size: 11px; font-weight: 600; letter-spacing: .04em; }
+#open-simulation:hover { color: var(--ink); border-color: var(--accent); }
+
 #atlas-panel, #atlas-info { position: fixed; z-index: 2; display: none; }
 body.view-atlas #atlas-panel, body.view-atlas #atlas-info { display: block; }
 #atlas-ui { display: none; }
