@@ -1,0 +1,151 @@
+# NeuralMap
+
+**A live 3D brain atlas of a neural network while it trains.**
+
+NeuralMap hooks a PyTorch model, samples what every layer is doing as training runs (activations, dead and saturated units, gradient and update magnitudes, attention patterns, top-activating inputs), and draws it as an isometric tower of glowing layers in your browser. Signal pulses run down the tower on each forward pass and back up on each backward pass. Layers that fail light up red and say why. The same run can be replayed later, or rendered to publication-quality matplotlib figures with no browser at all.
+
+![NeuralMap atlas of a character-level GPT](docs/images/atlas-chargpt.png)
+
+## Install
+
+```bash
+pip install -e ".[torch]"        # from a clone; Python >= 3.10, PyTorch >= 2.0
+```
+
+The core package (record, replay, report, synthetic runs) needs only numpy and matplotlib. PyTorch is required only to watch a model.
+
+## Use it in three lines
+
+```python
+import neuralmap
+
+nm = neuralmap.watch(model)                 # opens the atlas at http://127.0.0.1:7070
+for x, y in loader:
+    loss = loss_fn(model(x), y)
+    opt.zero_grad(); loss.backward(); opt.step()
+    nm.step(loss=loss, inputs=x)            # after every optimiser step
+nm.close()
+```
+
+`watch` samples one step in every `every` (default 10). Step 0 is always sampled. On the other steps the hooks do nothing. Each run is recorded under `.neuralmap/runs/<timestamp>-<name>/`, so it survives the process.
+
+Useful options: `watch(model, every=10, name="exp1", serve=False, port=7070, max_units=128, topk=8, decode=fn)`. `decode` turns one input row into a string (for example token ids to text), so the inspector can show top-activating inputs as text.
+
+## Try it without your own model
+
+```bash
+neuralmap demo chargpt              # tiny GPT on Darwin; watch attention heads specialise
+neuralmap demo mnist                # small CNN; conv feature maps and channel pillars
+neuralmap synth runs/synthetic      # a synthetic run with dead / exploding layers, no torch needed
+neuralmap serve runs/synthetic
+```
+
+![MNIST CNN: conv feature maps and channel pillars](docs/images/atlas-mnist.png)
+
+Demo flags: `--steps`, `--every`, `--device cpu|cuda`, `--no-serve`, `--keep-serving`, `--open`. Ctrl+C during a demo stops training and still saves the run.
+
+## Remote machines and Claude Code (no IDE, no display)
+
+The server binds to `127.0.0.1` by default. When it starts it prints the exact SSH tunnel command for the machine it is running on:
+
+```text
+NeuralMap atlas: http://127.0.0.1:7070/
+Remote? ssh -L 7070:localhost:7070 you@gpu-box
+```
+
+Run that `ssh -L` command on your laptop, then open `http://localhost:7070`. If you bind to a public interface instead (`--host 0.0.0.0`), a random access token is generated and the URL includes `?token=...`. The token is then kept in an HttpOnly cookie.
+
+You don't need a browser at all. Every run is a plain directory, so you can:
+
+```bash
+neuralmap runs                                  # list recorded runs, newest first
+neuralmap serve                                 # replay the newest run
+neuralmap serve .neuralmap/runs/20261121-0547-chargpt
+neuralmap report .neuralmap/runs/20261121-0547-chargpt   # figures (PDF + 300 dpi PNG) + atlas.md
+```
+
+`report` writes `atlas.md`, a Markdown table with one row per layer: kind, dead fraction, gradient norm, update ratio, role and the evidence for it. Next to it are figures for loss, gradient-norm and dead-fraction heatmaps, update ratios against the typical 1e-4 to 1e-2 band, per-head attention entropy, and activation histograms. These are a good fit for agents and terminals: Claude Code can read the Markdown and look at the PNGs.
+
+## Reading the atlas
+
+| element | meaning |
+|---|---|
+| tower | one slab per layer, in forward order, input at the top |
+| pillars | sampled units; height and colour show mean \|activation\| (blue low → yellow high), normalised per layer over the whole run |
+| short dark stubs | dead units (never active in the sampled batch) |
+| downward pulses / upward pulses | forward signal / backward gradient, brightness ∝ log gradient norm |
+| rings with arcs and threads | attention heads; tiles show 16×16 attention patterns |
+| tiles on conv layers | feature maps of the first sample |
+| red outline | an active alert on that layer |
+| dim wireframe | a layer NeuralMap could not instrument (marked "unsupported", never guessed) |
+
+![Inspector on an attention layer](docs/images/inspector.png)
+
+Click a layer to open the inspector. It shows activation histograms over time, dead and saturated fractions, ‖∇W‖₂, update ratio, feature maps or attention patterns, and the inputs that most activate each unit. Space plays and pauses, ← and → step, L returns to live, Esc closes the inspector.
+
+## How roles are computed (and which are hypotheses)
+
+Every label shows its evidence. Labels are of two kinds.
+
+**Measured facts** (badge `MEASURED`) are threshold rules on recorded statistics:
+
+| role / alert | rule |
+|---|---|
+| dead layer | more than 50% of units have max \|activation\| < 1e-6 over the batch, for 5 consecutive sampled steps |
+| saturated | more than 50% of tanh/sigmoid units are at their rails (\|tanh\| > 0.97; sigmoid < 0.015 or > 0.985), for 5 consecutive sampled steps |
+| gradient bottleneck | ‖∇W‖ < 1e-7, or under 1/1000 of the median across layers |
+| unstable (exploding gradients) | non-finite values, or ‖∇W‖ more than 100× the median across layers |
+| stalled (weights not updating) | ‖ΔW‖ / ‖W‖ < 1e-5 per step |
+| loss spike | loss above the mean of the last 20 sampled losses by more than 3σ and by more than 1% of the largest loss seen |
+| healthy *kind* | none of the above |
+
+A layer with an alert is never called healthy.
+
+**Hypotheses** (badge `HYPOTHESIS`) are interpretations of attention heads, based on where each head's attention mass goes:
+
+| head role | rule |
+|---|---|
+| previous-token head | more than 40% of attention on position t−1 |
+| self/current-token head | more than 50% on position t |
+| attention-sink head | more than 50% on the first position |
+| sharp / broad head | normalised entropy H / log S below 0.3 / above 0.9 |
+| mixed head | none of the above |
+
+An attention layer is labelled by its most common specialised head. Its evidence lists the mix of all heads, for example `4 heads: 3 mixed head, 1 previous-token head`. These labels describe behaviour on the sampled batch. They are not causal claims about what the head computes.
+
+## Architecture
+
+```text
+ training loop                       background worker                     browser
+ ─────────────                       ─────────────────                     ───────
+ model ──hooks──► TorchAdapter ──► Session.step ──queue──► Analyzer ──► Recorder ──► run dir
+                 (device stats,     (every N steps)        (alerts,      (meta.json,   │
+                  one host sync)                            roles,        graph.json,  │
+                                                            top-k)        frames.ndjson)│
+                                                               │                       ▼
+                                                               └──► AtlasServer ──SSE──► three.js atlas
+                                                                    (HTTP + SSE,          (store, glyphs,
+                                                                     stdlib only)          flow, inspector)
+                                    neuralmap report ◄── RunReader ◄── run dir ──► matplotlib figures + atlas.md
+```
+
+- **Low overhead.** Statistics are computed on the device. They are moved to the host in one transfer per sampled step. Weight snapshots for update ratios are copied asynchronously into pinned host buffers. Steps that are not sampled cost one boolean check per hook.
+- **Framework-neutral protocol.** The front-end and the report only see `protocol.py` dataclasses serialised as JSON. Adapters for other frameworks plug in at that point.
+- **Honest about gaps.** Layers whose hooks fail are marked unsupported. Missing, NaN and trimmed data each have their own visual state and are never drawn as zero.
+
+## Development
+
+```bash
+pip install -e ".[torch,dev]"
+python -m pytest -q
+node --test tests/web/*.test.mjs
+```
+
+## Roadmap
+
+- **v2:** Keras and JAX adapters; zero-code `neuralmap run train.py`; a Claude Code skill that reads `atlas.md` and diagnoses runs; CKA representation drift between checkpoints.
+- **v3:** a VS Code panel.
+
+## Acknowledgements
+
+The visual direction was inspired by @poetengineer__'s "growing a mind" piece. The chargpt demo trains on the introduction to Charles Darwin's *On the Origin of Species* (1859, public domain). three.js is vendored under its MIT licence.
