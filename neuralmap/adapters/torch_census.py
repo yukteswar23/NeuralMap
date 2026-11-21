@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import base64
 import time
 from pathlib import Path
 
@@ -193,9 +194,162 @@ def _unit_matrix(tensor, kind, batch):
 class CensusRunner:
     """Measure all traceable neurons on a probe set and produce storage-ready arrays."""
 
-    def __init__(self, model, graph_fn, probe: ProbeSet, layout="landmark", seed=0, decode=None):
+    def __init__(self, model, graph_fn, probe: ProbeSet, layout="landmark", seed=0, decode=None,
+                 loss_fn=None, probe_targets=None):
         self.model, self.graph_fn, self.probe = model, graph_fn, probe
         self.layout, self.seed, self.decode = layout, seed, decode
+        self.loss_fn, self.probe_targets = loss_fn, probe_targets
+
+    def _forward_capture(self, inputs, zero=None, grad=False):
+        from .torch_adapter import candidate_modules
+        graph = _as_graph(self.graph_fn())
+        modules = candidate_modules(self.model)
+        captures = {}
+        handles = []
+
+        def replace(value, module, index):
+            if isinstance(value, torch.Tensor):
+                axis = 1 if value.ndim >= 4 else value.ndim - 1
+                if index < 0 or index >= value.shape[axis]:
+                    raise ValueError("neuron index is outside the layer output")
+                copy = value.clone()
+                copy.select(axis, index).zero_()
+                return copy
+            if isinstance(value, tuple):
+                values = list(value)
+                for i, item in enumerate(values):
+                    if isinstance(item, torch.Tensor):
+                        values[i] = replace(item, module, index)
+                        break
+                return type(value)(values)
+            if isinstance(value, list):
+                values = list(value)
+                for i, item in enumerate(values):
+                    if isinstance(item, torch.Tensor):
+                        values[i] = replace(item, module, index)
+                        break
+                return values
+            return value
+
+        for node in graph["nodes"]:
+            name = node["id"]
+            module = modules.get(name)
+            if module is None:
+                continue
+            def hook(mod, args, output, key=name, layer=module):
+                value = _out_tensor(output)
+                if key == (zero[0] if zero else None):
+                    output = replace(output, mod, zero[1])
+                    value = _out_tensor(output)
+                captures[key] = value
+                return output
+            handles.append(module.register_forward_hook(hook))
+        flags = {module: module.training for module in self.model.modules()}
+        try:
+            self.model.eval()
+            with (torch.enable_grad() if grad else torch.no_grad()):
+                output = self.model(*inputs)
+        finally:
+            for handle in handles:
+                handle.remove()
+            for module, training in flags.items():
+                module.training = training
+        return output, captures
+
+    def ablate(self, neuron_id: str):
+        graph = _as_graph(self.graph_fn())
+        if not isinstance(neuron_id, str) or ":" not in neuron_id:
+            raise ValueError("neuron must be layer_id:index")
+        layer_id, raw_index = neuron_id.rsplit(":", 1)
+        try:
+            index = int(raw_index)
+        except ValueError as exc:
+            raise ValueError("neuron index must be an integer") from exc
+        node = next((n for n in graph["nodes"] if n["id"] == layer_id), None)
+        if node is None or index < 0 or index >= int(node.get("n_units", 0)):
+            raise ValueError(f"unknown neuron {neuron_id!r}")
+        device = next(self.model.parameters(), torch.empty(0)).device
+        inputs = tuple(t.to(device) for t in self.probe.tensors)
+        baseline_out, baseline = self._forward_capture(inputs)
+        changed_out, changed = self._forward_capture(inputs, zero=(layer_id, index))
+        downstream = set()
+        children = {}
+        for edge in graph.get("edges", []):
+            children.setdefault(edge["src"], []).append(edge["dst"])
+        todo = list(children.get(layer_id, []))
+        while todo:
+            name = todo.pop()
+            if name in downstream:
+                continue
+            downstream.add(name)
+            todo.extend(children.get(name, []))
+        effects = []
+        for child in graph["nodes"]:
+            name = child["id"]
+            if name not in downstream or baseline.get(name) is None or changed.get(name) is None:
+                continue
+            a, b = baseline[name].detach().float(), changed[name].detach().float()
+            if a.shape != b.shape:
+                continue
+            if child.get("kind") == "conv" or (a.ndim >= 4 and a.shape[1] == child.get("n_units")):
+                delta = (a - b).abs().mean(dim=(0, *range(2, a.ndim)))
+            else:
+                delta = (a - b).abs().reshape(a.shape[0], -1, a.shape[-1]).mean((0, 1))
+            values = delta.cpu().numpy()
+            rows = np.argsort(-values, kind="stable")[:20]
+            effects.append({"layer": name, "neurons": [{"index": int(i), "mean_abs_delta": float(values[i])}
+                                                          for i in rows]})
+        delta_loss = None
+        if self.loss_fn is not None and self.probe_targets is not None:
+            targets = self.probe_targets.to(device) if isinstance(self.probe_targets, torch.Tensor) else self.probe_targets
+            with torch.no_grad():
+                before = self.loss_fn(baseline_out, targets)
+                after = self.loss_fn(changed_out, targets)
+            delta_loss = float((after - before).detach().float().mean().cpu())
+        return {"neuron": neuron_id, "downstream": effects, "delta_loss": delta_loss,
+                "provenance": {"probe_hash": self.probe.hash, "probe_kind": self.probe.kind}}
+
+    def erf(self, neuron_id: str):
+        graph = _as_graph(self.graph_fn())
+        if not isinstance(neuron_id, str) or ":" not in neuron_id:
+            raise ValueError("neuron must be layer_id:index")
+        layer_id, raw_index = neuron_id.rsplit(":", 1)
+        try:
+            unit = int(raw_index)
+        except ValueError as exc:
+            raise ValueError("neuron index must be an integer") from exc
+        node = next((n for n in graph["nodes"] if n["id"] == layer_id), None)
+        if node is None or unit < 0 or unit >= int(node.get("n_units", 0)):
+            raise ValueError(f"unknown neuron {neuron_id!r}")
+        if not self.probe.tensors or self.probe.tensors[0].ndim != 4:
+            raise ValueError("effective receptive field requires image probe inputs")
+        device = next(self.model.parameters(), torch.empty(0)).device
+        inputs = [t.to(device) for t in self.probe.tensors]
+        x = inputs[0].detach().clone().requires_grad_(True)
+        inputs[0] = x
+        _, captures = self._forward_capture(tuple(inputs), grad=True)
+        activation = captures.get(layer_id)
+        if activation is None:
+            raise ValueError(f"layer {layer_id!r} was not observed")
+        if node.get("kind") == "conv" or activation.ndim >= 4:
+            per_sample = activation[:, unit].reshape(len(x), -1).mean(dim=1)
+        else:
+            per_sample = activation[..., unit].reshape(len(x), -1).mean(dim=1)
+        sample_ids = torch.argsort(per_sample.detach(), descending=True, stable=True)[:3]
+        maps = []
+        import torch.nn.functional as F
+        for sample_id in sample_ids:
+            grad_x = torch.autograd.grad(per_sample[int(sample_id)], x,
+                                         retain_graph=True, allow_unused=False)[0][int(sample_id)]
+            heat = grad_x.abs().mean(dim=0, keepdim=True)[None]
+            heat = F.interpolate(heat, size=(32, 32), mode="bilinear", align_corners=False)[0, 0]
+            heat = heat.detach().cpu().numpy()
+            peak = float(np.max(heat, initial=0.0))
+            norm = heat / peak if peak > 0 else np.zeros_like(heat)
+            encoded = base64.b64encode(np.rint(np.clip(norm, 0, 1) * 255).astype(np.uint8).tobytes()).decode("ascii")
+            maps.append({"sample": int(sample_id), "map_b64": encoded})
+        return {"neuron": neuron_id, "maps": maps,
+                "provenance": {"probe_hash": self.probe.hash, "probe_kind": self.probe.kind}}
 
     def run(self, step: int, prev: dict | None = None):
         from .torch_adapter import candidate_modules, classify
@@ -217,7 +371,9 @@ class CensusRunner:
         try:
             self.model.eval()
             with torch.no_grad():
-                self.model(*self.probe.tensors)
+                device = next(self.model.parameters(), torch.empty(0)).device
+                probe_inputs = tuple(t.to(device) for t in self.probe.tensors)
+                self.model(*probe_inputs)
         finally:
             for handle in handles:
                 handle.remove()

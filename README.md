@@ -128,6 +128,8 @@ Ask uses the same read-only evidence tools as `neuralmap query` and returns the 
 
 When the atlas server is started with an access token, `POST /api/ask` accepts `{ "question": "..." }` and `GET /api/annotations` reads saved notes. `POST /api/annotations` appends a user note. Annotation records live in `annotations.ndjson`; revisions append a new record that supersedes the earlier note.
 
+For a live session with a probe, `GET /api/ablate?neuron=layer:index` reports downstream activation changes when the training loop next calls `nm.step()`. With an image probe, `GET /api/erf?neuron=layer:index` returns normalized effective-receptive-field maps for the top probe samples. Pass `loss_fn=` and `probe_targets=` to `watch` to include the probe-loss change in ablation results.
+
 ## Architecture
 
 ```text

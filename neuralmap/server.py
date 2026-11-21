@@ -222,6 +222,19 @@ class _Handler(BaseHTTPRequestHandler):
                     return self._json(404, {"error": "no run directory"})
                 from .agent.annotations import AnnotationStore
                 return self._json(200, {"annotations": AnnotationStore(Path(run_dir)).list()})
+            if path in ("/api/ablate", "/api/erf"):
+                if not src.live or atlas.request_action is None:
+                    return self._json(404, {"error": "live action unavailable"})
+                neuron = qs.get("neuron", [None])[0]
+                if not neuron:
+                    return self._json(400, {"error": "missing neuron=layer:index"})
+                action = "ablate" if path == "/api/ablate" else "erf"
+                try:
+                    return self._json(200, atlas.request_action(action, neuron))
+                except TimeoutError as exc:
+                    return self._json(504, {"error": str(exc)})
+                except (ValueError, RuntimeError) as exc:
+                    return self._json(400, {"error": str(exc)})
             if path == "/api/stream":
                 return self._stream()
             return self._json(404, {"error": "not found"})
@@ -401,6 +414,7 @@ class AtlasServer:
         self._ask_lock = threading.Lock()
         self._ask_inflight = False
         self._ask_requests = deque()
+        self.request_action = None
 
     def _register(self) -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=1000)

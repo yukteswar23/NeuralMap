@@ -7,6 +7,8 @@ and require the census to match them exactly.
 import base64
 import hashlib
 import json
+import threading
+import time
 import zlib
 
 import numpy as np
@@ -481,3 +483,124 @@ def test_probe_endpoints_and_live_census_event(tmp_path):
     census_events = [d for ev, d in events if ev == "census"]
     assert [d["step"] for d in census_events] == [1, 3]
     assert [d["k"] for d in census_events] == ks
+
+
+class AblationNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.a, self.r, self.b = nn.Linear(1, 2, bias=False), nn.ReLU(), nn.Linear(2, 1, bias=False)
+        with torch.no_grad():
+            self.a.weight.copy_(torch.tensor([[1.], [2.]]))
+            self.b.weight.copy_(torch.tensor([[3., 4.]]))
+
+    def forward(self, x):
+        return self.b(self.r(self.a(x)))
+
+
+def test_ablation_matches_analytic_delta_and_loss():
+    model = AblationNet()
+    x = torch.tensor([[1.], [2.]])
+    targets = torch.zeros(2, 1)
+    probe = ProbeSet.from_inputs([x], size=2)
+    runner = CensusRunner(model, traced(model, x), probe,
+                          loss_fn=lambda out, target: ((out - target) ** 2).mean(),
+                          probe_targets=targets)
+    result = runner.ablate("a:0")
+    by_layer = {item["layer"]: item["neurons"] for item in result["downstream"]}
+    assert by_layer["r"][0]["index"] == 0 and by_layer["r"][0]["mean_abs_delta"] == 1.5
+    assert by_layer["b"][0]["mean_abs_delta"] == 4.5
+    assert result["delta_loss"] is not None and result["delta_loss"] < 0
+
+
+def test_ablation_preserves_module_modes_batchnorm_and_grads():
+    torch.manual_seed(3)
+    model = BNNet().train()
+    model.head.eval()
+    x = torch.randn(4, 1, 8, 8)
+    graph_fn = traced(model, x)
+    model(x).sum().backward()
+    modes = {m: m.training for m in model.modules()}
+    buffers = {n: b.clone() for n, b in model.named_buffers()}
+    grads = {n: p.grad.clone() if p.grad is not None else None for n, p in model.named_parameters()}
+    runner = CensusRunner(model, graph_fn, ProbeSet.from_inputs([x], size=4))
+    assert runner.ablate("conv:0")["downstream"]
+    assert {m: m.training for m in model.modules()} == modes
+    assert all(torch.equal(b, dict(model.named_buffers())[n]) for n, b in buffers.items())
+    assert all((p.grad is None) == (grads[n] is None) and
+               (p.grad is None or torch.equal(p.grad, grads[n]))
+               for n, p in model.named_parameters())
+
+
+def test_erf_for_single_conv_matches_kernel_footprint():
+    class OneConv(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv2d(1, 1, 3, bias=False)
+            with torch.no_grad():
+                self.conv.weight.fill_(1)
+
+        def forward(self, x):
+            return self.conv(x)
+
+    model = OneConv()
+    x = torch.ones(4, 1, 3, 3)
+    runner = CensusRunner(model, traced(model, x), ProbeSet.from_inputs([x], size=4))
+    result = runner.erf("conv:0")
+    assert len(result["maps"]) == 3
+    raw = base64.b64decode(result["maps"][0]["map_b64"])
+    assert len(raw) == 32 * 32 and min(raw) == max(raw) == 255
+
+
+def test_live_action_runs_on_next_session_step(tmp_path):
+    model = AblationNet()
+    x = torch.tensor([[1.], [2.]])
+    session = neuralmap.watch(model, every=1, run_dir=tmp_path / "live-action", port=0,
+                              token="secret", census_every=0, probe=x)
+    try:
+        model(x); session.step(inputs=x)  # establish the graph and drain training stats
+        base = f"http://127.0.0.1:{session.server.port}/api/ablate?token=secret&neuron=a:0"
+        results = []
+        thread = threading.Thread(target=lambda: results.append(http(base)))
+        thread.start()
+        deadline = time.monotonic() + 2
+        while session._action_queue.empty() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not session._action_queue.empty()
+        model(x); session.step(inputs=x)
+        thread.join(5)
+        assert results and results[0][0] == 200 and json.loads(results[0][2])["neuron"] == "a:0"
+    finally:
+        session.close()
+
+
+def test_live_erf_endpoint_runs_on_next_step(tmp_path):
+    class OneConv(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv2d(1, 1, 3, bias=False)
+            with torch.no_grad():
+                self.conv.weight.fill_(1)
+
+        def forward(self, x):
+            return self.conv(x)
+
+    model = OneConv()
+    x = torch.ones(4, 1, 3, 3)
+    session = neuralmap.watch(model, every=1, run_dir=tmp_path / "live-erf", port=0,
+                              token="secret", census_every=0, probe=x)
+    try:
+        model(x); session.step(inputs=x)
+        url = f"http://127.0.0.1:{session.server.port}/api/erf?token=secret&neuron=conv:0"
+        results = []
+        thread = threading.Thread(target=lambda: results.append(http(url)))
+        thread.start()
+        deadline = time.monotonic() + 2
+        while session._action_queue.empty() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not session._action_queue.empty()
+        model(x); session.step(inputs=x)
+        thread.join(5)
+        assert results and results[0][0] == 200
+        assert len(json.loads(results[0][2])["maps"][0]["map_b64"]) == 1368
+    finally:
+        session.close()

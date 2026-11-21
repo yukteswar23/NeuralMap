@@ -78,10 +78,12 @@ class Session:
     def __init__(self, model, every: int = 10, name: str | None = None, run_dir=None, serve: bool = True,
                  host: str = "127.0.0.1", port: int = 7070, token: str | None = None,
                  open_browser: bool = False, max_units: int = 128, topk: int = 8, decode=None,
-                 census_every: int = 25, probe=None, probe_size: int = 256, layout: str = "landmark"):
+                 census_every: int = 25, probe=None, probe_size: int = 256, layout: str = "landmark",
+                 loss_fn=None, probe_targets=None):
         self.model = model
         self.every = max(1, int(every))
         self.decode = decode
+        self.loss_fn, self.probe_targets = loss_fn, probe_targets
         self.step_count = 0
         self.url: str | None = None
         self.adapter = TorchAdapter(model, max_units=max_units)
@@ -96,7 +98,7 @@ class Session:
         self.census_writer = CensusWriter(self.run_dir) if self.census_every else None
         self.census_reader = CensusReader(self.run_dir) if self.census_every else None
         self.probe_set = (ProbeSet.from_probe(probe, size=probe_size) if probe is not None else
-                          ProbeSet.training(probe_size)) if self.census_every else None
+                          ProbeSet.training(probe_size) if self.census_every else None)
         self._probe_saved = False
         self._prev_census = None
         self._last_census_step = None
@@ -114,6 +116,7 @@ class Session:
         self.source: MemorySource | None = None
         self.server: AtlasServer | None = None
         self._queue: queue.Queue = queue.Queue(maxsize=_QUEUE_MAX)
+        self._action_queue: queue.Queue = queue.Queue(maxsize=16)
         self._worker = threading.Thread(target=self._run, daemon=True, name="neuralmap-session")
         self._worker.start()
         # flush frames/top-k/roles if the script exits (or crashes) without close()
@@ -131,6 +134,7 @@ class Session:
             self.source.run_dir = self.run_dir
             self.server = AtlasServer(self.source, host=host, port=port, token=token)
             self.server.census_run_dir = self.run_dir
+            self.server.request_action = self._request_live_action
             self.url = self.server.start()
         except Exception:
             log.warning("neuralmap: could not start the atlas server; recording only", exc_info=True)
@@ -175,6 +179,7 @@ class Session:
         try:
             if self.adapter.active:
                 self._sample(loss, inputs)
+            self._drain_live_actions()
             if self.census_every and self.probe_set is not None:
                 if self.probe_set.kind == "training" and inputs is not None:
                     self.probe_set.add_training_batch(inputs, self.step_count)
@@ -271,6 +276,47 @@ class Session:
         if self.server is not None:
             self.server.census_run_dir = self.run_dir
             self.server.publish("census", {"k": k, "step": int(step)})
+
+    def _request_live_action(self, action, neuron_id):
+        if self.probe_set is None or self.probe_set.size <= 0:
+            raise RuntimeError("a probe is required for live ablation or ERF")
+        request = {"action": action, "neuron": neuron_id, "event": threading.Event(), "cancelled": False}
+        try:
+            self._action_queue.put_nowait(request)
+        except queue.Full as exc:
+            raise RuntimeError("live action queue is full") from exc
+        if not request["event"].wait(10.0):
+            request["cancelled"] = True
+            raise TimeoutError("timed out waiting for the next nm.step")
+        result = request.get("result", {})
+        if "error" in result:
+            raise ValueError(result["error"])
+        return result
+
+    def _drain_live_actions(self):
+        if self.probe_set is None or self.probe_set.size <= 0 or self.adapter.graph is None:
+            return
+        while True:
+            try:
+                request = self._action_queue.get_nowait()
+            except queue.Empty:
+                return
+            if request["cancelled"]:
+                request["event"].set()
+                continue
+            active = self.adapter.active
+            self.adapter.active = False
+            try:
+                runner = CensusRunner(self.model, lambda: self.adapter.graph, self.probe_set,
+                                      layout=self.census_layout, decode=self.decode,
+                                      loss_fn=self.loss_fn, probe_targets=self.probe_targets)
+                fn = runner.ablate if request["action"] == "ablate" else runner.erf
+                request["result"] = fn(request["neuron"])
+            except Exception as exc:
+                request["result"] = {"error": str(exc)}
+            finally:
+                self.adapter.active = active
+                request["event"].set()
 
     def _offer_topk(self, per_sample, inputs) -> None:
         g = self.adapter.graph
