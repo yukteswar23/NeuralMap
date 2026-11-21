@@ -294,6 +294,13 @@ export class AtlasScene {
     this.resize();
   }
 
+  /** Pause (hidden tab) or resume the render loop. */
+  setActive(on) {
+    this.renderer.setAnimationLoop(on ? this._loop : null);
+    if (on) this.resize();
+    else if (this._tipEl) this._tipEl.classList.remove('on');
+  }
+
   /** Tear everything down: loop, listeners, layer objects, stage, fx, DOM overlays, GL. */
   dispose() {
     this.renderer.setAnimationLoop(null);

@@ -6,6 +6,11 @@
 // `from` for /api/frames. It advances only for frames actually accepted (new step) and, after a gap fill,
 // to max(nFrames, from + returned.length). Duplicates never advance it, so a later reconnect can never
 // skip frames published while the client was disconnected.
+//
+// Census (spec §4): censusSource() is the census fetch abstraction (census.js) bound to this client's base,
+// token and run path; live sessions announce each new census with an SSE `census` event (onCensus).
+
+import { censusSource } from './census.js';
 
 export class HttpError extends Error {
   constructor(url, status) {
@@ -50,6 +55,11 @@ export class DataClient {
   }
 
   get isStatic() { return this.runPath !== null; }
+
+  /** Census transport for this run (API: /api/census*, static: <run>/census/*). */
+  censusSource() {
+    return censusSource({ base: this.base, token: this.isStatic ? null : this.token, runPath: this.runPath });
+  }
 
   url(path) {
     const u = this.base + path;
@@ -127,11 +137,12 @@ export class DataClient {
    *   onFrame(frame)        one live frame from the stream
    *   onFrames(frames)      a batch recovered by a gap fill (falls back to onFrame per frame)
    *   onGraph(graph)        onRoles({roles, topk})
+   *   onCensus(entry)       a new census was written (SSE `census`; payload as sent by the server)
    *   onStatus(state, info) state: 'connecting' | 'live' | 'reconnecting' | 'degraded' | 'idle' | 'ended' (training finished)
    *                         'degraded' info: {reason: 'gap-fill', error, retryIn}
    * Returns { close() }.
    */
-  connect({ onGraph = () => {}, onFrame = () => {}, onFrames = null, onRoles = () => {}, onStatus = () => {} } = {}) {
+  connect({ onGraph = () => {}, onFrame = () => {}, onFrames = null, onRoles = () => {}, onStatus = () => {}, onCensus = () => {} } = {}) {
     if (!this.live || this.isStatic) {
       onStatus('idle', {});
       return { close() {} };
@@ -225,6 +236,7 @@ export class DataClient {
       });
       es.addEventListener('end', () => { ended = true; onStatus('ended', {}); });
       es.addEventListener('roles', (ev) => { const r = parse(ev); if (r) onRoles(r); });
+      es.addEventListener('census', (ev) => { if (!this._closed) onCensus(parse(ev) ?? {}); });
       es.addEventListener('frame', (ev) => {
         const f = parse(ev);
         if (!f) return;

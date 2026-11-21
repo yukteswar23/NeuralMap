@@ -46,7 +46,7 @@ export class Hud {
         <dt>Speed</dt><dd class="tput">—</dd>
         <dt>Frames</dt><dd><span class="frames num">0</span><span class="dim every"></span></dd>
       </dl>
-      <div class="sec">Encoding</div>
+      <div class="sec enc">Encoding</div>
       <div class="legend">
         <div class="ramp-row"><span class="lg-ramp"></span></div>
         <div class="ramp-lab"><span>0</span><span>${texHtml('unit mean $|a|$')}</span><span>run max</span></div>

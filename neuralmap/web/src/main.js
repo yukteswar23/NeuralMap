@@ -2,6 +2,8 @@
 // drive them from the store's cursor, and mount the HUD (top-left), timeline (bottom) and inspector (right).
 // Theme: light by default, ?theme= or the remembered choice; the HUD button or the T key toggles it.
 // The vendored fonts are loaded before anything draws text to a canvas.
+// Views (top tabs): "Neuron atlas" (census point cloud, atlas.js) when the run has a census, else only
+// "Architecture" (the tower). ?view=atlas|arch picks the first view. The hidden view's render loop is paused.
 
 import { DataClient, HttpError } from './data.js';
 import { Store } from './store.js';
@@ -13,7 +15,9 @@ import { shouldPulse } from './pulse.js';
 import { Hud } from './hud.js';
 import { Timeline, keyAction } from './timeline.js';
 import { Inspector } from './inspector.js';
-import { applyTheme, initialTheme, nextTheme, themeEvents } from './theme.js';
+import { applyTheme, initialTheme, nextTheme, themeEvents, tokens } from './theme.js';
+import { CensusStore } from './census.js';
+import { Atlas, mountAtlasPanel } from './atlas.js';
 
 const params = new URLSearchParams(location.search);
 const token = params.get('token');
@@ -21,6 +25,7 @@ const runPath = params.get('run');
 const focusId = params.get('select');
 const startStep = params.has('step') ? Number(params.get('step')) : null;
 const autoplay = params.get('play') === '1';
+const startView = params.get('view');
 
 const ALERT_WINDOW = 5;             // an alert stays active for the 5 frames up to the cursor (brief)
 
@@ -74,7 +79,54 @@ async function main() {
   let hover = null;
   let linkState = runPath ? 'replay' : 'connecting';
   let pulseCount = 0;                               // number of pulses emitted (automation / tests)
-  window.neuralmap = { store, scene, client, player, glyphs, hud, timeline, inspector, applyTheme, get flow() { return flow; }, get pulses() { return pulseCount; } };   // debugging / automation
+  const census = new CensusStore(client.censusSource());
+  let atlas = null;
+  let view = 'arch';
+  window.neuralmap = { store, scene, client, player, glyphs, hud, timeline, inspector, applyTheme, census, get flow() { return flow; }, get pulses() { return pulseCount; }, get atlas() { return atlas; }, get view() { return view; } };   // debugging / automation
+
+  // views -------------------------------------------------------------------------------------------
+  const setView = (v) => {
+    view = v === 'atlas' && atlas ? 'atlas' : 'arch';
+    document.body.classList.toggle('view-atlas', view === 'atlas');
+    for (const b of document.querySelectorAll('#tabs [data-view]')) b.setAttribute('aria-selected', String(b.dataset.view === view));
+    scene.setActive(view === 'arch');
+    atlas?.setActive(view === 'atlas');
+  };
+  window.neuralmap.setView = setView;
+  $('tabs').addEventListener('click', (e) => { const b = e.target.closest('[data-view]'); if (b) setView(b.dataset.view); });
+  /** Training step the atlas shows: the timeline cursor, else the newest census. */
+  const atlasStep = () => store.current()?.step ?? census.latest?.step ?? 0;
+
+  /** (Re)read the census index; on the first census build the atlas. Load the newest census first (it is
+   *  what opens), then the older ones in the background for scrubbing. Never blocks the tower. */
+  let censusRun = null;
+  const startCensus = async () => {
+    const t0 = performance.now();
+    let entries;
+    try { entries = await census.loadIndex(); } catch (err) { console.warn('[neuralmap] census index unavailable', err); return; }
+    if (!entries.length) return;
+    const first = !atlas;
+    if (first) {
+      atlas = new Atlas($('neurons'), census, tokens());
+      mountAtlasPanel($('atlas-panel'), $('atlas-info'), atlas);
+      atlas.on('select', (d) => console.info('[neuralmap] neuron', d.neuron >= 0 ? `${d.layer}:${d.index}` : 'none'));
+      document.body.classList.add('has-census');
+      setView(startView === 'arch' ? 'arch' : 'atlas');
+    }
+    await census.load(census.latest.k);
+    atlas.setStep(atlasStep());
+    if (first) {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));   // drawn
+      window.neuralmap.censusLoadMs = performance.now() - t0;
+    }
+    if (censusRun) return;
+    censusRun = (async () => {
+      for (const e of [...census.entries].reverse()) {
+        try { await census.load(e.k); } catch (err) { console.warn('[neuralmap] census', e.k, err); }
+      }
+      censusRun = null;
+    })();
+  };
 
   const restyle = () => {
     for (const [id, g] of glyphs) {
@@ -170,6 +222,7 @@ async function main() {
 
   store.addEventListener('cursor', (e) => {
     const { frame } = e.detail;
+    if (atlas && frame) atlas.setStep(frame.step);
     const pulse = shouldPulse({ ...e.detail, hasFrame: !!frame });
     // glyphs animate exactly when particles fly (one step of time); every other move snaps
     applyFrame(frame, pulse ? 1 : 0);
@@ -213,6 +266,7 @@ async function main() {
   }
   readout();
 
+  startCensus();
   if (focusId && store.node(focusId)) store.select(focusId, null);
   if (autoplay && !init.live) player.play();
 
@@ -222,6 +276,7 @@ async function main() {
       onFrame: (f) => store.addFrame(f),          // live: store emits 'frame' {live: true} + cursor 'live'
       onFrames: (batch) => store.setFrames(batch), // gap fill: one 'frames' event, no pulses
       onRoles: (r) => store.setRoles(r),
+      onCensus: () => startCensus(),
       onStatus: (state, info) => {
         if (state === 'degraded') { degraded = info; linkState = 'live'; readout(); return; }
         if (state === 'live' && info.recovered) degraded = null;

@@ -228,3 +228,22 @@ test('a hello with live=false reports ended', async () => {
   assert.equal(status.at(-1)[0], 'ended');
   c.close();
 });
+
+test('census: SSE `census` events reach onCensus, and censusSource() shares base / token / run path', async () => {
+  const srv = mockServer();
+  const c = new DataClient({ token: 't0', backoff: { min: 5, max: 20 } });
+  await c.init();
+  const seen = [];
+  c.connect({ onCensus: (e) => seen.push(e) });
+  srv.sources.at(-1).emit('census', { k: 3, step: 120 });
+  assert.deepEqual(seen, [{ k: 3, step: 120 }]);
+  const urls = [];
+  globalThis.fetch = async (url) => { urls.push(url); return { ok: false, status: 404 }; };
+  assert.equal(await c.censusSource().index(), null);
+  assert.equal(urls[0], '/api/census?token=t0');
+  const s = new DataClient({ runPath: 'runs/x/' }).censusSource();
+  assert.equal(s.isStatic, true);
+  await s.index();
+  assert.equal(urls[1], 'runs/x/census/index.json');
+  c.close();
+});
