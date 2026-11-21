@@ -3,6 +3,12 @@
 
 const finite = (x) => Number.isFinite(x);
 
+export function probeTileRect(sheet, index) {
+  if (!sheet || !Number.isInteger(index) || index < 0 || index >= sheet.count) return null;
+  return { x: (index % sheet.cols) * sheet.tile_w, y: Math.floor(index / sheet.cols) * sheet.tile_h,
+    width: sheet.tile_w, height: sheet.tile_h };
+}
+
 function layerMean(st) {
   const values = st?.unit_act;
   if (!values?.length) return null;

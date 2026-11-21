@@ -51,7 +51,7 @@ Demo flags: `--steps`, `--every`, `--device cpu|cuda`, `--no-serve`, `--keep-ser
 
 The **Neuron atlas** tab adds a probe-conditioned census of individual channels and hidden units alongside the architecture view. It provides a stable 3D projection across checkpoints, layer and cluster filters, measured/interpolated state, top probe examples, approximate wiring, co-firing neighbours, representation-drift trails, image support boxes, annotations, and JSON/PNG export. Search for a unit as `layer:index`, click to pin it, or select its architecture layer to isolate the matching points.
 
-The Architecture view also provides **Signal Lab ↗**, a separate retro engineering window for non-mutating simulations of the current measured frame. It continuously sends activation carriers forward, gradient carriers backward, or both; exposes carrier rate, active-layer and strongest-route telemetry; keeps the run timeline available; and opens a magnified focus inset for the strongest layer. Press `S` to pause/resume the carrier field, `T` to change theme, and `Esc` to close the lab.
+The Architecture view also provides **Signal Lab ↗**, a separate retro engineering window for non-mutating simulations of the current measured frame. A calibrated input-injection deck cycles real probe images (or decoded text), scans them, and launches carriers into layer 0. The lab continuously sends activation carriers forward, gradient carriers backward, or both; exposes carrier rate, active-layer and strongest-route telemetry; keeps the run timeline available; and opens a magnified focus inset for the strongest layer. Press `S` to pause/resume the carrier field, `T` to change theme, and `Esc` to close the lab.
 
 | light | dark |
 |---|---|
