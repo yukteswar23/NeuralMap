@@ -1,10 +1,15 @@
 // Vertical-tower layout: input at the top, depth increases along -Y.
 
 export const SPACING = 3.2;
+/** Tallest outline box any glyph may have. Every glyph keeps all of its geometry inside its own box,
+ *  so with boxes <= 0.6 * SPACING there is always >= 0.4 * SPACING of empty slab between layers. */
+export const SLAB = 0.6 * SPACING;
 
+// Outline-box heights. Pillar kinds use the full slab so the unit pillars (which must stay inside the
+// box) get the most vertical resolution.
 const HEIGHT = {
-  embedding: 0.6, linear: 0.8, conv: 1.0, attention: 1.2,
-  norm: 0.12, activation: 0.3, pool: 0.5, other: 0.6,
+  embedding: 0.8, linear: SLAB, conv: SLAB, attention: SLAB,
+  norm: 0.4, activation: 1.0, pool: 0.6, other: 0.6,
 };
 // embedding/attention get a wider footprint (brief); conv too, so its feature-map tiles stay legible
 const WIDE = new Set(['embedding', 'attention', 'conv']);

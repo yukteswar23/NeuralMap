@@ -7,6 +7,7 @@ import { computeLayout } from './layout.js';
 import { AtlasScene, fmtCount } from './scene.js';
 import { createGlyph } from './glyphs.js';
 import { SignalFlow } from './flow.js';
+import { shouldPulse } from './pulse.js';
 
 const params = new URLSearchParams(location.search);
 const token = params.get('token');
@@ -79,7 +80,8 @@ async function main() {
   let flow = null;
   let hover = null;
   let linkState = runPath ? 'replay' : 'connecting';
-  window.neuralmap = { store, scene, client, player, glyphs, get flow() { return flow; } };   // debugging / automation
+  let pulseCount = 0;                               // number of pulses emitted (automation / tests)
+  window.neuralmap = { store, scene, client, player, glyphs, get flow() { return flow; }, get pulses() { return pulseCount; } };   // debugging / automation
 
   const restyle = () => {
     for (const [id, g] of glyphs) {
@@ -88,9 +90,17 @@ async function main() {
     }
   };
 
-  /** Push the cursor frame into every glyph, refresh alert outlines. */
+  /** Push the cursor frame into every glyph, refresh alert outlines. Glyphs normalise by the store's
+   *  run-wide maxima (runStats), so a replay frame renders the same whatever else is loaded or trimmed. */
+  const ctx = { unitMax: 0, meanAbsMax: 0, trimmed: null };   // reused: no allocation per frame
   const applyFrame = (frame, delta) => {
-    for (const [id, g] of glyphs) g.update(frame?.layers?.[id], delta);
+    const R = store.runStats;
+    ctx.trimmed = frame?.trimmed ?? null;
+    for (const [id, g] of glyphs) {
+      ctx.unitMax = R.unitMax.get(id) ?? 0;
+      ctx.meanAbsMax = R.meanAbsMax.get(id) ?? 0;
+      g.update(frame?.layers?.[id], delta, ctx);
+    }
     const active = new Map();
     if (frame) for (const a of store.alerts({ window: ALERT_WINDOW })) if (a.layer) active.set(a.layer, a.kind);
     for (const [id, g] of glyphs) g.setAlert(active.get(id) ?? null);
@@ -153,18 +163,21 @@ async function main() {
   player.onChange = readout;
 
   store.addEventListener('cursor', (e) => {
-    const { frame, prev, cursor, source } = e.detail;
-    const delta = prev < 0 ? 0 : cursor - prev;
-    applyFrame(frame, delta);
-    // Particles only for single steps of time: a new live frame, or a replay play / scrub step.
-    // Bulk loads, gap fills and jumps never pulse.
-    if (flow && frame && (source === 'live' || (source === 'user' && Math.abs(delta) === 1))) {
+    const { frame } = e.detail;
+    const pulse = shouldPulse({ ...e.detail, hasFrame: !!frame });
+    // glyphs animate exactly when particles fly (one step of time); every other move snaps
+    applyFrame(frame, pulse ? 1 : 0);
+    if (flow && pulse) {
       flow.pulseForward(frame);
-      flow.pulseBackward(frame);
+      flow.pulseBackward(frame, store.runStats);
     }
+    if (pulse) pulseCount++;
     readout();
   });
-  store.addEventListener('frames', readout);      // bulk loads / gap fills (no per-frame animation)
+  // New frames can raise the run-wide normalisers; re-render the held frame (snap) when no cursor event
+  // will follow. Bulk loads / gap fills never animate.
+  store.addEventListener('frames', () => { applyFrame(store.current(), 0); readout(); });
+  store.addEventListener('frame', () => { if (!store.follow) applyFrame(store.current(), 0); });
 
   setStatus(runPath ? 'LOADING RUN…' : 'CONNECTING…', 'info', runPath ?? location.host);
   let init;

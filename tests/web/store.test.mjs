@@ -139,3 +139,40 @@ test('cursor events carry their source so only single time steps animate', () =>
   const cur = ev.filter(([t]) => t === 'cursor').map(([, d]) => [d.source, d.prev, d.cursor]);
   assert.deepEqual(cur, [['bulk', -1, 1], ['live', 1, 2], ['user', 2, 1], ['follow', 1, 2]]);
 });
+
+// ---- run-wide normalisers ------------------------------------------------------------------------
+
+const nf = (step, ua, g) => ({ step, alerts: [], layers: { a: { unit_act: ua, grad_norm: g }, b: { unit_act: null, grad_norm: null } } });
+
+test('runStats: per-layer unit max, mean |act| max and log10 grad range over all loaded frames', () => {
+  const s = new Store();
+  s.setMeta({}, false);
+  s.setFrames([nf(0, [1, 2, null], 0.01), nf(10, [4, 0, 0], 100), nf(20, [0.5, 0.5, 0.5], 1)]);
+  const R = s.runStats;
+  assert.equal(R.unitMax.get('a'), 4);
+  assert.equal(R.unitMax.has('b'), false);
+  assert.ok(Math.abs(R.meanAbsMax.get('a') - 1.5) < 1e-6);     // mean of [1, 2] (NaN unit excluded)
+  assert.ok(Math.abs(R.meanAbsMaxAll - 1.5) < 1e-6);
+  assert.equal(R.gradLogLo, -2);
+  assert.equal(R.gradLogHi, 2);
+});
+
+test('runStats ignore non-finite / zero values and do not shrink when old unit_act is trimmed', () => {
+  const s = new Store();
+  s.setMeta({}, true);
+  s.addFrame(nf(0, [9, NaN], 0));                        // big early unit, zero grad (no log)
+  for (let i = 1; i <= UNIT_ACT_FRAMES + 5; i++) s.addFrame(nf(i, [1, 1], Infinity));
+  assert.equal(s.frames[0].layers.a.unit_act, null);     // trimmed...
+  assert.equal(s.runStats.unitMax.get('a'), 9);          // ...but the normaliser still remembers it
+  assert.equal(s.runStats.gradLogLo, Infinity);          // no finite positive grad seen
+});
+
+test('a replay frame normalises identically however the cursor got there', () => {
+  const s = new Store();
+  s.setMeta({}, false);
+  s.setFrames(Array.from({ length: 30 }, (_, i) => nf(i, [i, 2 * i], 10 ** (i / 10))));
+  const snap = () => ({ u: s.runStats.unitMax.get('a'), g: [s.runStats.gradLogLo, s.runStats.gradLogHi] });
+  s.setCursor(5); const a = snap();
+  s.setCursor(29); s.setCursor(0); s.setCursor(5);
+  assert.deepEqual(snap(), a);
+});

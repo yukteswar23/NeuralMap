@@ -1,18 +1,39 @@
 // Layer glyphs: one small machine per layer kind. Every visual channel is bound to a recorded quantity
-// from protocol.LayerStats; the binding is stated next to the code that draws it. Nothing moves for
-// decoration except the chandelier "breathing" (amplitude fixed, length = data) and the alert pulse.
+// from protocol.LayerStats; the binding is stated next to the code that draws it. The only motion that
+// is not data is the alert pulse on the outline.
 //
 // createGlyph(node, box) -> {
-//   group, pickables, update(stats, frameDelta), setSelected(bool), setHover(bool), setAlert(kind|null),
-//   unitAt(intersection) -> int|null, tick(dt, t), dispose()
+//   group, pickables, update(stats, frameDelta, ctx), setSelected(bool), setHover(bool),
+//   setAlert(kind|null), unitAt(intersection) -> int|null, tick(dt, t), dispose()
 // }
-// update() and tick() never allocate: instance matrices/colours are rewritten in place, thumbnails are
-// decoded straight into the existing DataTexture buffers.
+// ctx (reused object, may be omitted): { unitMax, meanAbsMax, trimmed }
+//   unitMax     per-layer max of unit_act over ALL loaded frames (Store.runStats) -> unit normaliser
+//   meanAbsMax  per-layer max of mean |act| over all loaded frames               -> collar normaliser
+//   trimmed     frame.trimmed ({payload, units}) when the store dropped heavy payloads of old frames
+//
+// Honest states (never conflated):
+//   dead unit         unit_act < 1e-6       grey hollow cage stub (+ dim red cap while a dead alert is on)
+//   non-finite unit   unit_act NaN / null    red cap stub
+//   non-finite layer  stats.nonfinite        data tinted red + "NON-FINITE" note
+//   no data           layer missing / unsupported / unit_act absent / null act_std
+//                     -> data hidden, dashed dim outline, note ("NO DATA", "UNSUPPORTED", ...)
+//   trimmed payload   thumbnails / unit_act not retained for old frames -> hidden + "NOT RETAINED" note
+//
+// update() and tick() never allocate (instance matrices / colours rewritten in place, thumbnails decoded
+// straight into the existing DataTexture buffers); note textures are built once per variant on first use.
 
 import * as THREE from 'three';
 import { C, CSS, FONT } from './theme.js';
 import { disposeTree } from './scene.js';
 import { decodeB64Into } from './b64.js';
+
+/** Legend strings for the HUD (Task 12): how heights / colours / thumbnails are normalised. */
+export const LEGEND = {
+  heights: 'heights: per-layer, normalised to run max',
+  colour: 'colour: deep blue → blue → white → yellow = 0 → run max (luminance increases monotonically)',
+  thumbnails: 'thumbnails: each 16×16 tile min–max normalised on its own',
+  dead: 'grey hollow stub = dead unit (mean |act| < 1e-6); red cap = non-finite',
+};
 
 // ------------------------------------------------------------------------------------------------
 // shared helpers
@@ -20,8 +41,8 @@ import { decodeB64Into } from './b64.js';
 
 const COL = {
   blue: new THREE.Color(C.blue), yellow: new THREE.Color(C.yellow), red: new THREE.Color(C.red),
-  white: new THREE.Color(C.white), grey: new THREE.Color(C.grey), black: new THREE.Color(0x000000),
-  deepBlue: new THREE.Color(0x0a1238),
+  white: new THREE.Color(C.white), grey: new THREE.Color(C.grey), deepBlue: new THREE.Color(0x0a1238),
+  capDim: new THREE.Color(C.red).multiplyScalar(0.35),
 };
 const DEAD_EPS = 1e-6;                 // unit_act below this = dead unit (brief)
 const TWEEN_RATE = 10;                 // 1/s: exponential approach of animated values to their targets
@@ -33,30 +54,34 @@ const _c = new THREE.Color();
 const _up = new THREE.Vector3(0, 1, 0);
 
 const clamp01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
-
-/** Unit colour from normalised activation a in [0,1]:
- *  hue lerps blue -> yellow, eased with smoothstep(.5,.8) (blue and yellow are complementary, so a
- *  linear mix would park most units on a neutral grey/lavender), and luminance rises as a^3 so only
- *  units near the layer's running max cross the bloom threshold. */
-function unitColor(out, a) {
-  const u = (a - 0.5) / 0.3;
-  const t = u <= 0 ? 0 : u >= 1 ? 1 : u * u * (3 - 2 * u);
-  out.copy(COL.blue).lerp(COL.yellow, t);
-  return out.multiplyScalar(0.22 + 0.78 * a * a * a);
-}
 const finite = (x) => typeof x === 'number' && Number.isFinite(x);
 
-/** Blue -> yellow -> white ramp, the single colour map for every 16x16 thumbnail (brief). */
-function rampMaterial(texture, { billboard = false, size = 1 } = {}) {
+// Unit / thumbnail colour ramp. Stops in linear RGB with strictly increasing luminance, so brightness
+// alone orders the values and no stop sits on a neutral grey (grey is reserved for dead units):
+//   0.00 deep blue (L .02) -> 0.40 palette blue (L .10) -> 0.75 ice white (L .58) -> 1.00 yellow (L .86)
+const RAMP_T = [0, 0.4, 0.75, 1];
+const RAMP = [
+  new THREE.Color().setRGB(0.006, 0.012, 0.16, THREE.LinearSRGBColorSpace),
+  new THREE.Color(C.blue),
+  new THREE.Color().setRGB(0.42, 0.58, 1.0, THREE.LinearSRGBColorSpace),
+  new THREE.Color(C.yellow).multiplyScalar(1.15),
+];
+function rampColor(out, a) {
+  a = clamp01(a);
+  let i = 0;
+  while (i < 2 && a > RAMP_T[i + 1]) i++;
+  const f = (a - RAMP_T[i]) / (RAMP_T[i + 1] - RAMP_T[i]);
+  return out.copy(RAMP[i]).lerp(RAMP[i + 1], f);
+}
+const glslColor = (c) => `vec3(${c.r.toFixed(4)}, ${c.g.toFixed(4)}, ${c.b.toFixed(4)})`;
+
+/** Thumbnail material: same luminance-monotone ramp as the units. Each tile is min-max normalised on
+ *  its own by the recorder (protocol.encode_u8_16x16), so tiles compare shapes, not magnitudes. */
+function rampMaterial(texture, { billboard = false, size = 1, gain = 0.6 } = {}) {
   return new THREE.ShaderMaterial({
-    uniforms: {
-      map: { value: texture },
-      uBlue: { value: COL.blue.clone() }, uYellow: { value: COL.yellow.clone() }, uWhite: { value: COL.white.clone() },
-      uSize: { value: size }, uGain: { value: 0.8 },
-    },
+    uniforms: { map: { value: texture }, uSize: { value: size }, uGain: { value: gain } },
     defines: billboard ? { BILLBOARD: '' } : {},
     side: THREE.DoubleSide,
-    transparent: true,
     vertexShader: /* glsl */`
       uniform float uSize;
       varying vec2 vUv;
@@ -72,24 +97,25 @@ function rampMaterial(texture, { billboard = false, size = 1 } = {}) {
       }`,
     fragmentShader: /* glsl */`
       uniform sampler2D map;
-      uniform vec3 uBlue, uYellow, uWhite;
       uniform float uGain;
       varying vec2 vUv;
+      vec3 ramp(float v) {
+        if (v < ${RAMP_T[1].toFixed(2)}) return mix(${glslColor(RAMP[0])}, ${glslColor(RAMP[1])}, v / ${RAMP_T[1].toFixed(2)});
+        if (v < ${RAMP_T[2].toFixed(2)}) return mix(${glslColor(RAMP[1])}, ${glslColor(RAMP[2])}, (v - ${RAMP_T[1].toFixed(2)}) / ${(RAMP_T[2] - RAMP_T[1]).toFixed(2)});
+        return mix(${glslColor(RAMP[2])}, ${glslColor(RAMP[3])}, (v - ${RAMP_T[2].toFixed(2)}) / ${(1 - RAMP_T[2]).toFixed(2)});
+      }
       void main() {
         // row 0 of the thumbnail is the top row (query 0 / image top)
         float v = texture2D(map, vec2(vUv.x, 1.0 - vUv.y)).r;
-        vec3 c = v < 0.5 ? mix(uBlue, uYellow, v * 2.0) : mix(uYellow, uWhite, (v - 0.5) * 2.0);
-        // thin frame so neighbouring tiles read as separate specimens
         vec2 e = min(vUv, 1.0 - vUv);
-        float edge = step(min(e.x, e.y), 0.03);
-        gl_FragColor = vec4(mix(c * uGain, vec3(0.95), edge * 0.35), 1.0);
+        float edge = step(min(e.x, e.y), 0.03);          // thin frame: tiles read as separate specimens
+        gl_FragColor = vec4(mix(ramp(v) * uGain, vec3(0.6), edge * 0.5), 1.0);
       }`,
   });
 }
 
 function thumbTexture() {
-  const data = new Uint8Array(256);
-  const t = new THREE.DataTexture(data, 16, 16, THREE.RedFormat, THREE.UnsignedByteType);
+  const t = new THREE.DataTexture(new Uint8Array(256), 16, 16, THREE.RedFormat, THREE.UnsignedByteType);
   t.magFilter = THREE.NearestFilter;
   t.minFilter = THREE.NearestFilter;
   t.generateMipmaps = false;
@@ -97,122 +123,192 @@ function thumbTexture() {
   return t;
 }
 
-/** Unit pillar geometry: base at y=0, top at y=1; per-face shade baked into vertex colours so the
- *  pillars read as solids under an unlit (palette-pure) material: top 1.0, +x .62, +z .82, rest .4. */
+/** Unit pillar: base y=0, top y=1; per-face shade baked into vertex colours (unlit, palette-pure). */
 function pillarGeometry() {
   const g = new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0);
   const shade = [0.62, 0.4, 1.0, 0.4, 0.82, 0.4];   // px nx py ny pz nz
   const col = new Float32Array(g.attributes.position.count * 3);
-  for (let f = 0; f < 6; f++) for (let v = 0; v < 4; v++) col.fill(shade[f], (f * 4 + v) * 3, (f * 4 + v) * 3 + 3);
+  for (let f = 0; f < 6; f++) col.fill(shade[f], f * 12, f * 12 + 12);
   g.setAttribute('color', new THREE.BufferAttribute(col, 3));
   return g;
 }
 
-/** Two-line left-of-glyph label: node.label (white) over node.id (dim), right-aligned.
- *  userData.screenPx (cap height in CSS px) asks AtlasScene to keep it a constant on-screen size. */
-function labelSprite(title, sub) {
-  const px = 44, gap = 10, pad = 14;
-  const f1 = `500 ${px}px ${FONT}`, f2 = `400 ${px}px ${FONT}`;
+/** Hollow cage (12 thin bars of a unit cube, base y=0): the dead-unit stub reads as "empty". */
+function cageGeometry(t = 0.16) {
+  const parts = [];
+  const bar = (sx, sy, sz, x, y, z) => parts.push(new THREE.BoxGeometry(sx, sy, sz).translate(x, y, z));
+  for (const x of [-0.5 + t / 2, 0.5 - t / 2]) for (const z of [-0.5 + t / 2, 0.5 - t / 2]) bar(t, 1, t, x, 0.5, z);
+  for (const y of [t / 2, 1 - t / 2]) {
+    for (const z of [-0.5 + t / 2, 0.5 - t / 2]) bar(1, t, t, 0, y, z);
+    for (const x of [-0.5 + t / 2, 0.5 - t / 2]) bar(t, t, 1, x, y, 0);
+  }
+  const pos = [], idx = [];
+  let base = 0;
+  for (const p of parts) {
+    const a = p.attributes.position.array;
+    for (let i = 0; i < a.length; i++) pos.push(a[i]);
+    for (let i = 0; i < p.index.count; i++) idx.push(p.index.array[i] + base);
+    base += p.attributes.position.count;
+    p.dispose();
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setIndex(idx);
+  return g;
+}
+
+function makeTextTexture(lines, colors, px = 44) {
+  const pad = 14, gap = 10;
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d');
-  ctx.font = f1; const w1 = ctx.measureText(title).width;
-  ctx.font = f2; const w2 = ctx.measureText(sub).width;
-  canvas.width = Math.ceil(Math.max(w1, w2)) + 2 * pad;
-  canvas.height = Math.round(px * 2 + gap + 2 * pad);
+  const fonts = lines.map((_, i) => `${i === 0 ? 500 : 400} ${px}px ${FONT}`);
+  let w = 0;
+  lines.forEach((l, i) => { ctx.font = fonts[i]; w = Math.max(w, ctx.measureText(l).width); });
+  canvas.width = Math.ceil(w) + 2 * pad;
+  canvas.height = Math.round(lines.length * px + (lines.length - 1) * gap + 2 * pad);
   ctx.textAlign = 'right';
   ctx.textBaseline = 'middle';
-  ctx.font = f1; ctx.fillStyle = CSS.white;
-  ctx.fillText(title, canvas.width - pad, pad + px * 0.5);
-  ctx.font = f2; ctx.fillStyle = CSS.dim;
-  ctx.fillText(sub, canvas.width - pad, pad + px * 1.5 + gap);
+  lines.forEach((l, i) => {
+    ctx.font = fonts[i];
+    ctx.fillStyle = colors[i];
+    ctx.fillText(l, canvas.width - pad, pad + px * (i + 0.5) + gap * i);
+  });
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.minFilter = THREE.LinearFilter;
   tex.generateMipmaps = false;
+  tex.userData = { aspect: canvas.width / canvas.height, capRatio: canvas.height / (px * 0.72), rows: lines.length };
+  return tex;
+}
+
+/** Constant-screen-size sprite (AtlasScene registers userData.screenPx sprites on the label layer). */
+function screenSprite(tex, px) {
   const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, depthTest: false }));
   s.center.set(1, 0.5);
   s.renderOrder = 20;
-  s.userData.capRatio = canvas.height / (px * 0.72);
-  s.userData.aspect = canvas.width / canvas.height;
-  s.userData.screenPx = 7.5;       // ~11 px monospace
-  s.userData.isLabel = true;
-  s.scale.set(s.userData.aspect, 1, 1);
+  s.userData.capRatio = tex.userData.capRatio;
+  s.userData.aspect = tex.userData.aspect;
+  s.userData.screenPx = px;
+  s.scale.set(tex.userData.aspect, 1, 1);
   return s;
 }
 
-/** Running-max normaliser (per layer): x / max(x seen so far). */
-class RunMax {
-  constructor() { this.max = 0; }
-  observe(arr) { for (let i = 0; i < arr.length; i++) { const v = arr[i]; if (v > this.max && Number.isFinite(v)) this.max = v; } }
-  norm(v) { return this.max > 0 && Number.isFinite(v) ? clamp01(v / this.max) : 0; }
-}
+const NOTE_TEXT = {
+  nodata: ['NO DATA', CSS.dim], unsupported: ['UNSUPPORTED · NOT RECORDED', CSS.dim],
+  nounits: ['NO UNIT DATA', CSS.dim], unitsTrimmed: ['UNIT DATA NOT RETAINED', CSS.dim],
+  thumbsTrimmed: ['THUMBNAILS NOT RETAINED', CSS.dim], nonfinite: ['NON-FINITE VALUES', CSS.red],
+};
 
 // ------------------------------------------------------------------------------------------------
-// pillar field: linear layers, conv channels (unit_act -> height/colour)
+// unit field: pillars (alive), cages (dead), caps (non-finite, or dead while a dead alert is active)
 // ------------------------------------------------------------------------------------------------
 
-class PillarField {
-  /** k pillars on a cols x rows grid inside a (w x d) rectangle centred at (cx, cz), base at y0. */
-  constructor(k, { w, d, cx = 0, cz = 0, y0 = 0, cols = Math.ceil(Math.sqrt(k)), fill = 0.42 }) {
-    this.k = k;
-    const rows = Math.ceil(k / cols);
-    const cw = w / cols, cd = d / rows;
-    this.foot = Math.min(cw, cd) * fill;
-    this.x = new Float32Array(k); this.z = new Float32Array(k);
-    for (let i = 0; i < k; i++) {
-      this.x[i] = cx - w / 2 + cw * ((i % cols) + 0.5);
-      this.z[i] = cz - d / 2 + cd * (Math.floor(i / cols) + 0.5);
-    }
-    this.y0 = y0;
-    this.h = new Float32Array(k).fill(0.15);       // current (animated) height
-    this.ht = new Float32Array(k).fill(0.15);      // target height
-    this.mesh = new THREE.InstancedMesh(pillarGeometry(), new THREE.MeshBasicMaterial({ vertexColors: true }), k);
-    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    for (let i = 0; i < k; i++) this.mesh.setColorAt(i, COL.grey);
-    // bounds for culling + picking computed once at the tallest possible pillar (0.15 + 2.2)
-    this.ht.fill(2.35); this.h.fill(2.35); this._write();
-    this.mesh.computeBoundingSphere(); this.mesh.computeBoundingBox();
-    this.ht.fill(0.15); this.h.fill(0.15); this._write();
+const S_HIDDEN = 0, S_ALIVE = 1, S_DEAD = 2, S_NAN = 3;
+
+class UnitField {
+  /**
+   * k units at positions (x[i], z[i]) with base y0; heights in [hMin, hMax] (inside the outline box).
+   * opts.angles: per-unit yaw (ring layouts); opts.fixedH: constant height (embedding cubes).
+   */
+  constructor(k, x, z, { y0, hMin, hMax, foot, footZ = foot, angles = null, fixedH = null }) {
+    Object.assign(this, { k, x, z, y0, hMin, hMax, foot, footZ, angles, fixedH });
+    this.stubH = Math.min(hMin * 1.6, hMax);
+    this.h = new Float32Array(k).fill(hMin);
+    this.ht = new Float32Array(k).fill(hMin);
+    this.state = new Uint8Array(k);
+    this.alertDead = false;
+    const mk = (geom, mat) => {
+      const m = new THREE.InstancedMesh(geom, mat, k);
+      m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      return m;
+    };
+    this.pillars = mk(pillarGeometry(), new THREE.MeshBasicMaterial({ vertexColors: true }));
+    this.cages = mk(cageGeometry(), new THREE.MeshBasicMaterial({ color: COL.grey }));
+    this.caps = mk(new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+    for (let i = 0; i < k; i++) { this.pillars.setColorAt(i, COL.blue); this.caps.setColorAt(i, COL.red); }
+    // bounds once at the tallest possible extent (picking + culling never recompute them)
+    this.state.fill(S_ALIVE); this.h.fill(fixedH ?? hMax); this._write();
+    for (const m of [this.pillars, this.cages, this.caps]) { m.computeBoundingSphere(); m.computeBoundingBox(); }
+    this.state.fill(S_HIDDEN); this._write();
+    this.meshes = [this.pillars, this.cages, this.caps];
     this.animating = false;
   }
 
-  /** Pillar height = 0.15 + 2.2 * norm(unit_act) (running max per layer); colour blue -> yellow by the
-   *  same normalised activation; dead units (unit_act < 1e-6) grey. (brief) */
-  set(unitAct, runMax, snap) {
-    const n = Math.min(this.k, unitAct ? unitAct.length : 0);
+  /** unitAct: per-unit mean |act|; norm: run max for this layer; nonfinite: layer flag. */
+  set(unitAct, norm, nonfinite, snap) {
+    const n = unitAct ? Math.min(this.k, unitAct.length) : 0;
     for (let i = 0; i < this.k; i++) {
-      const v = i < n ? unitAct[i] : NaN;
-      const a = runMax.norm(v);
-      this.ht[i] = 0.15 + 2.2 * a;
-      if (!(v >= DEAD_EPS)) _c.copy(COL.grey);          // dead, missing or non-finite
-      else unitColor(_c, a);
-      this.mesh.setColorAt(i, _c);
+      if (i >= n) { this.state[i] = S_HIDDEN; continue; }
+      const v = unitAct[i];
+      if (!Number.isFinite(v)) { this.state[i] = S_NAN; continue; }
+      if (v < DEAD_EPS) { this.state[i] = S_DEAD; continue; }
+      this.state[i] = S_ALIVE;
+      const a = norm > 0 ? clamp01(v / norm) : 0;
+      // height = hMin + (hMax - hMin) * unit_act / run max  (fits inside the layer's outline box)
+      this.ht[i] = this.fixedH ?? this.hMin + (this.hMax - this.hMin) * a;
+      rampColor(_c, a);                                     // colour = same normalised activation
+      if (nonfinite) _c.lerp(COL.red, 0.55);                // layer reported non-finite stats
+      this.pillars.setColorAt(i, _c);
     }
-    this.mesh.instanceColor.needsUpdate = true;
-    if (snap) { this.h.set(this.ht); this._write(); this.animating = false; } else this.animating = true;
+    this.pillars.instanceColor.needsUpdate = true;
+    this._caps();
+    if (snap) { this.h.set(this.ht); this._write(); this.animating = false; } else { this.animating = true; this._write(); }
+  }
+
+  setDeadAlert(on) { if (this.alertDead !== on) { this.alertDead = on; this._caps(); this._write(); } }
+
+  _caps() {
+    for (let i = 0; i < this.k; i++) {
+      if (this.state[i] === S_NAN) this.caps.setColorAt(i, COL.red);
+      else if (this.state[i] === S_DEAD) this.caps.setColorAt(i, COL.capDim);
+    }
+    this.caps.instanceColor.needsUpdate = true;
   }
 
   tick(dt) {
     if (!this.animating) return;
-    const k = 1 - Math.exp(-TWEEN_RATE * dt);
+    const kk = 1 - Math.exp(-TWEEN_RATE * dt);
     let moving = false;
     for (let i = 0; i < this.k; i++) {
       const d = this.ht[i] - this.h[i];
-      if (Math.abs(d) > 1e-3) { this.h[i] += d * k; moving = true; } else this.h[i] = this.ht[i];
+      if (Math.abs(d) > 1e-3) { this.h[i] += d * kk; moving = true; } else this.h[i] = this.ht[i];
     }
     this._write();
     this.animating = moving;
   }
 
-  _write() {
-    for (let i = 0; i < this.k; i++) {
-      _p.set(this.x[i], this.y0, this.z[i]);
-      _s.set(this.foot, this.h[i], this.foot);
-      _m.compose(_p, _q.identity(), _s);
-      this.mesh.setMatrixAt(i, _m);
-    }
-    this.mesh.instanceMatrix.needsUpdate = true;
+  _place(mesh, i, sx, sy, sz, y) {
+    _p.set(this.x[i], y, this.z[i]);
+    if (this.angles) _q.setFromAxisAngle(_up, this.angles[i]); else _q.identity();
+    _s.set(sx, sy, sz);
+    mesh.setMatrixAt(i, _m.compose(_p, _q, _s));
   }
+
+  _write() {
+    const f = this.foot, fz = this.footZ, y0 = this.y0;
+    for (let i = 0; i < this.k; i++) {
+      const st = this.state[i];
+      this._place(this.pillars, i, st === S_ALIVE ? f : 0, st === S_ALIVE ? Math.max(this.h[i], 1e-3) : 0, st === S_ALIVE ? fz : 0, y0);
+      const stub = st === S_DEAD || st === S_NAN;
+      this._place(this.cages, i, st === S_DEAD ? f : 0, st === S_DEAD ? this.stubH : 0, st === S_DEAD ? fz : 0, y0);
+      const cap = st === S_NAN || (st === S_DEAD && this.alertDead);
+      this._place(this.caps, i, cap ? f * 1.06 : 0, cap ? 0.045 : 0, cap ? fz * 1.06 : 0, y0 + (stub ? this.stubH : 0));
+    }
+    for (const m of [this.pillars, this.cages, this.caps]) m.instanceMatrix.needsUpdate = true;
+  }
+
+  setVisible(on) { for (const m of this.meshes) m.visible = on; }
+}
+
+/** Grid positions for k units over a (w x d) rectangle centred at (cx, cz). */
+function grid(k, w, d, { cx = 0, cz = 0, cols = Math.ceil(Math.sqrt(k)) } = {}) {
+  const rows = Math.ceil(k / cols), cw = w / cols, cd = d / rows;
+  const x = new Float32Array(k), z = new Float32Array(k);
+  for (let i = 0; i < k; i++) {
+    x[i] = cx - w / 2 + cw * ((i % cols) + 0.5);
+    z[i] = cz - d / 2 + cd * (Math.floor(i / cols) + 0.5);
+  }
+  return { x, z, cell: Math.min(cw, cd) };
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -225,362 +321,390 @@ export function createGlyph(node, box) {
   group.name = `glyph:${node.id}`;
   const pickables = [];
   const textures = [];
-  const ticks = [];                                   // per-kind animators: fn(dt, t)
-  const runMax = new RunMax();
+  const ticks = [];
   const sampled = node.sampled_units?.length ? node.sampled_units : null;
   const k = Math.max(1, sampled ? sampled.length : Math.min(node.n_units || 1, 128));
   const unitFromInstance = (i) => (i === null || i === undefined ? null : (sampled ? sampled[i] ?? i : i));
+  const unsupported = !!node.meta?.unsupported;
+  const base = -h / 2;                 // bottom of the outline box
+  const top = h / 2;                   // nothing may rise above this
+  const PLATE = 0.06;                  // base plates are inset 1 % so their edges never z-fight the outline
 
-  // outline (brief: EdgesGeometry, white .25; selected -> yellow 1; alert -> red pulsing)
-  const outline = new THREE.LineSegments(
-    new THREE.EdgesGeometry(new THREE.BoxGeometry(w, h, d)),
+  // outlines: solid (data present) and dashed dim (no data)
+  const boxEdges = new THREE.EdgesGeometry(new THREE.BoxGeometry(w, h, d));
+  const outline = new THREE.LineSegments(boxEdges,
     new THREE.LineBasicMaterial({ color: C.white, transparent: true, opacity: 0.25, depthWrite: false }));
-  group.add(outline);
+  const dashed = new THREE.LineSegments(boxEdges.clone(),
+    new THREE.LineDashedMaterial({ color: C.white, transparent: true, opacity: 0.22, dashSize: 0.18, gapSize: 0.14, depthWrite: false }));
+  dashed.computeLineDistances();
+  dashed.visible = false;
+  group.add(outline, dashed);
 
-  // invisible hit volume for the layer as a whole (sits under unit meshes, which are picked first)
   const hitMat = new THREE.MeshBasicMaterial({ visible: false });
   const addHit = (geom, y = 0) => { const m = new THREE.Mesh(geom, hitMat); m.position.y = y; group.add(m); pickables.push(m); return m; };
+  addHit(new THREE.BoxGeometry(w, h, d));      // whole-layer pick volume (unit meshes are tested first)
 
-  // floating label, screen-left of the glyph (iso screen-left = (-1, 0, +1))
-  const label = labelSprite(node.label || node.id, node.id);
-  const off = (w / 2) * 1.0 + 0.9;
-  label.position.set(-off * 0.7071 - w / 2 * 0.2929, 0, off * 0.7071 + d / 2 * 0.2929);
+  // label (node.label over node.id) and a note line below it, screen-left of the glyph
+  const off = w / 2 + 0.9;
+  const lx = -off * 0.7071 - (w / 2) * 0.2929, lz = off * 0.7071 + (d / 2) * 0.2929;
+  const labelTex = makeTextTexture([node.label || node.id, node.id], [CSS.white, CSS.dim]);
+  const label = screenSprite(labelTex, 7.5);
+  label.position.set(lx, 0, lz);
   group.add(label);
+  const noteTex = {};
+  const note = screenSprite(makeTextTexture(['·'], [CSS.dim]), 6.5);
+  textures.push(note.material.map);
+  note.visible = false;
+  group.add(note);
+  let noteKey = null;
+  const setNote = (key) => {
+    if (key === noteKey) return;
+    noteKey = key;
+    if (!key) { note.visible = false; return; }
+    if (!noteTex[key]) { noteTex[key] = makeTextTexture([NOTE_TEXT[key][0]], [NOTE_TEXT[key][1]]); textures.push(noteTex[key]); }
+    const t = noteTex[key];
+    note.material.map = t;
+    note.userData.aspect = t.userData.aspect;  // AtlasScene reads aspect from userData on every resize
+    note.userData.capRatio = t.userData.capRatio;
+    note.scale.x = note.scale.y * t.userData.aspect;
+    note.visible = true;
+  };
+  // the note hangs just below the two-row label (sprite centre shifted by ~2 of its own heights)
+  note.position.set(lx, 0, lz);
+  note.center.set(1, 2.1);
+
+  const setNoData = (key) => {                 // key null = data present
+    const on = !!key;
+    outline.visible = !on;
+    dashed.visible = on;
+    if (on) setNote(key);
+    return on;
+  };
 
   let update = () => {};
   let unitAt = () => null;
-  const base = -h / 2;
+  let deadAlertTarget = null;                  // UnitField that shows dead caps on a 'dead' alert
+
+  const unitState = (st, ctx) => {
+    if (unsupported) return 'unsupported';
+    if (!st) return 'nodata';
+    if (!st.unit_act) return ctx?.trimmed?.units ? 'unitsTrimmed' : 'nounits';
+    return null;
+  };
 
   switch (node.kind) {
-    case 'linear': {
-      // base plate (footprint) + unit pillar field
-      const plate = new THREE.Mesh(new THREE.BoxGeometry(w, 0.06, d),
-        new THREE.MeshStandardMaterial({ color: 0x05060a, roughness: 0.9, metalness: 0 }));
-      plate.position.y = base + 0.03;
+    case 'linear':
+    case 'conv': {
+      const plate = new THREE.Mesh(new THREE.BoxGeometry(w * 0.99, PLATE, d * 0.99), new THREE.MeshStandardMaterial({ color: 0x05060a, roughness: 0.9 }));
+      plate.position.y = base + PLATE / 2;
       group.add(plate);
-      pickables.push(plate);
-      const field = new PillarField(k, { w: w * 0.94, d: d * 0.94, y0: base + 0.06 });
-      group.add(field.mesh);
-      pickables.unshift(field.mesh);
+      const conv = node.kind === 'conv';
+      // conv: channel pillars in the back half, feature-map tiles in the front half
+      const G = conv ? grid(k, w * 0.94, d * 0.42, { cz: -d * 0.24, cols: Math.min(k, 32) }) : grid(k, w * 0.94, d * 0.94);
+      const field = new UnitField(k, G.x, G.z, {
+        y0: base + PLATE, hMin: 0.08, hMax: top - 0.04 - (base + PLATE), foot: G.cell * (conv ? 0.5 : 0.42),
+      });
+      field.meshes.forEach((m) => group.add(m));
+      pickables.unshift(field.pillars, field.cages, field.caps);
+      deadAlertTarget = field;
       ticks.push((dt) => field.tick(dt));
-      update = (st, snap) => {
-        if (st?.unit_act) runMax.observe(st.unit_act);
-        field.set(st?.unit_act, runMax, snap);
+      const tiles = [];
+      if (conv) {
+        const nT = 8, perRow = 4;
+        const tile = Math.min((w * 0.94) / perRow * 0.86, d * 0.21);
+        for (let i = 0; i < nT; i++) {
+          const tex = thumbTexture();
+          textures.push(tex);
+          const m = new THREE.Mesh(new THREE.PlaneGeometry(tile, tile), rampMaterial(tex, { gain: 0.5 }));
+          m.rotation.x = -Math.PI / 2;
+          m.position.set(-w * 0.47 + (w * 0.94 / perRow) * ((i % perRow) + 0.5), base + PLATE + 0.015, d * (0.12 + 0.24 * Math.floor(i / perRow)));
+          m.visible = false;
+          group.add(m);
+          tiles.push({ mesh: m, tex });
+        }
+      }
+      update = (st, snap, ctx) => {
+        const nd = unitState(st, ctx);
+        setNoData(nd);
+        field.setVisible(!nd);
+        if (!nd) field.set(st.unit_act, ctx?.unitMax ?? 0, !!st.nonfinite, snap);
+        let thumbNote = null;
+        if (conv) {
+          const fm = st?.feature_maps;
+          if (fm) {
+            for (let i = 0; i < tiles.length; i++) {
+              const t = tiles[i];
+              t.mesh.visible = i < fm.length && !!fm[i];
+              if (t.mesh.visible) { decodeB64Into(fm[i], t.tex.image.data); t.tex.needsUpdate = true; }
+            }
+          } else {
+            for (const t of tiles) t.mesh.visible = false;      // never show stale tiles
+            if (st && ctx?.trimmed?.payload) thumbNote = 'thumbsTrimmed';
+          }
+        }
+        if (!nd) setNote(st?.nonfinite ? 'nonfinite' : thumbNote);
       };
-      unitAt = (hit) => (hit.object === field.mesh ? unitFromInstance(hit.instanceId) : null);
+      unitAt = (hit) => (field.meshes.includes(hit.object) ? unitFromInstance(hit.instanceId) : null);
       break;
     }
 
     case 'activation': {
-      // collar ring: emissive intensity = mean |act| (mean of unit_act, the per-unit mean |activation|);
-      // colour tints white -> red with sat_frac (full red at 20 % saturated units).
+      // collar ring near the bottom of the box; crown of unit ticks rising inside the box
       const R = Math.min(w * 0.46, 4.6);
-      const collarMat = new THREE.MeshStandardMaterial({ color: 0x0b0b0b, emissive: COL.white.clone(), emissiveIntensity: 0.3, roughness: 0.4 });
-      const collar = new THREE.Mesh(new THREE.TorusGeometry(R, 0.055, 10, 96), collarMat);
+      const y0 = base + 0.08;
+      const collarMat = new THREE.MeshStandardMaterial({ color: 0x0b0b0b, emissive: COL.white.clone(), emissiveIntensity: 0.2, roughness: 0.4 });
+      const collar = new THREE.Mesh(new THREE.TorusGeometry(R, 0.045, 10, 96), collarMat);
       collar.rotation.x = Math.PI / 2;
+      collar.position.y = y0;
       group.add(collar);
-      // crown of unit ticks around the collar: tick height = 0.05 + 0.9 * norm(unit_act); colour as pillars
-      const tickGeom = pillarGeometry();
-      const ticksMesh = new THREE.InstancedMesh(tickGeom, new THREE.MeshBasicMaterial({ vertexColors: true }), k);
-      const th = new Float32Array(k).fill(0.05), tt = new Float32Array(k).fill(0.05);
-      const writeTicks = () => {
-        for (let i = 0; i < k; i++) {
-          const a = (i / k) * Math.PI * 2;
-          _p.set(Math.cos(a) * R, 0, Math.sin(a) * R);
-          _q.setFromAxisAngle(_up, -a);
-          _s.set(0.06, th[i], 0.035);
-          _m.compose(_p, _q, _s);
-          ticksMesh.setMatrixAt(i, _m);
-        }
-        ticksMesh.instanceMatrix.needsUpdate = true;
-      };
-      th.fill(0.95); writeTicks(); ticksMesh.computeBoundingSphere(); th.fill(0.05); writeTicks();
-      for (let i = 0; i < k; i++) ticksMesh.setColorAt(i, COL.grey);
-      group.add(ticksMesh);
-      pickables.unshift(ticksMesh);
-      addHit(new THREE.CylinderGeometry(R + 0.1, R + 0.1, Math.max(h, 0.3), 32, 1, true));
-      let animating = false;
-      ticks.push((dt) => {
-        if (!animating) return;
-        const kk = 1 - Math.exp(-TWEEN_RATE * dt);
-        let moving = false;
-        for (let i = 0; i < k; i++) { const dd = tt[i] - th[i]; if (Math.abs(dd) > 1e-3) { th[i] += dd * kk; moving = true; } else th[i] = tt[i]; }
-        writeTicks();
-        animating = moving;
-      });
-      update = (st, snap) => {
-        const ua = st?.unit_act;
+      const x = new Float32Array(k), z = new Float32Array(k), ang = new Float32Array(k);
+      for (let i = 0; i < k; i++) { const a = (i / k) * Math.PI * 2; x[i] = Math.cos(a) * R; z[i] = Math.sin(a) * R; ang[i] = -a; }
+      const field = new UnitField(k, x, z, { y0, hMin: 0.04, hMax: top - 0.04 - y0, foot: 0.06, footZ: 0.035, angles: ang });
+      field.meshes.forEach((m) => group.add(m));
+      pickables.unshift(field.pillars, field.cages, field.caps);
+      deadAlertTarget = field;
+      ticks.push((dt) => field.tick(dt));
+      update = (st, snap, ctx) => {
+        const nd = unitState(st, ctx);
+        setNoData(nd);
+        field.setVisible(!nd);
+        collar.visible = !nd;
+        if (nd) return;
+        const ua = st.unit_act;
         let mean = 0, n = 0;
-        if (ua) {
-          runMax.observe(ua);
-          for (let i = 0; i < ua.length; i++) if (Number.isFinite(ua[i])) { mean += ua[i]; n++; }
-          mean = n ? mean / n : 0;
-        }
-        collarMat.emissiveIntensity = 0.06 + 0.6 * Math.min(mean, 2.0);           // mean |act|
-        collarMat.emissive.copy(COL.white).lerp(COL.red, clamp01((st?.sat_frac ?? 0) / 0.2));   // sat_frac
-        for (let i = 0; i < k; i++) {
-          const v = ua && i < ua.length ? ua[i] : NaN;
-          const a = runMax.norm(v);
-          tt[i] = 0.05 + 0.9 * a;
-          if (!(v >= DEAD_EPS)) _c.copy(COL.grey); else unitColor(_c, a);
-          ticksMesh.setColorAt(i, _c);
-        }
-        ticksMesh.instanceColor.needsUpdate = true;
-        if (snap) { th.set(tt); writeTicks(); animating = false; } else animating = true;
+        for (let i = 0; i < ua.length; i++) if (Number.isFinite(ua[i])) { mean += ua[i]; n++; }
+        mean = n ? mean / n : 0;
+        // collar intensity = layer mean |act| relative to its own run max; capped well below the bloom
+        // dominance of the unit data. Tint white -> red with sat_frac (full red at 20 % saturated).
+        const rel = ctx?.meanAbsMax > 0 ? clamp01(mean / ctx.meanAbsMax) : 0;
+        collarMat.emissiveIntensity = 0.05 + 0.4 * rel;
+        collarMat.emissive.copy(COL.white).lerp(COL.red, clamp01((st.sat_frac ?? 0) / 0.2));
+        if (st.nonfinite) collarMat.emissive.copy(COL.red);
+        field.set(ua, ctx?.unitMax ?? 0, !!st.nonfinite, snap);
+        setNote(st.nonfinite ? 'nonfinite' : null);
       };
-      unitAt = (hit) => (hit.object === ticksMesh ? unitFromInstance(hit.instanceId) : null);
+      unitAt = (hit) => (field.meshes.includes(hit.object) ? unitFromInstance(hit.instanceId) : null);
       break;
     }
 
     case 'norm': {
-      // translucent plate; thickness = 0.08 * act_std (clamped to [0.25, 4]) -> normalised output scale
-      const plateMat = new THREE.MeshStandardMaterial({
-        color: C.white, transparent: true, opacity: 0.35, roughness: 0.3, depthWrite: false,
-      });
+      // translucent white plate (opacity .35); thickness = 0.08 * act_std (clamped [0.25, 4]) -> the
+      // output scale the norm produces. Max thickness 0.32 < box height 0.4.
+      const plateMat = new THREE.MeshStandardMaterial({ color: C.white, transparent: true, opacity: 0.35, roughness: 0.3, depthWrite: false });
       const plate = new THREE.Mesh(new THREE.BoxGeometry(w * 0.96, 0.08, d * 0.96), plateMat);
       group.add(plate);
-      pickables.push(plate);
       let sy = 1, syT = 1;
       ticks.push((dt) => { if (Math.abs(syT - sy) > 1e-3) { sy += (syT - sy) * (1 - Math.exp(-TWEEN_RATE * dt)); plate.scale.y = sy; } });
       update = (st, snap) => {
-        syT = finite(st?.act_std) ? Math.min(4, Math.max(0.25, st.act_std)) : 0.25;
+        const nd = unsupported ? 'unsupported' : !st || !finite(st.act_std) ? 'nodata' : null;
+        setNoData(nd);
+        plate.visible = !nd;
+        if (nd) return;
+        syT = Math.min(4, Math.max(0.25, st.act_std));
         if (snap) { sy = syT; plate.scale.y = sy; }
+        plateMat.color.copy(st.nonfinite ? COL.red : COL.white);
+        setNote(st.nonfinite ? 'nonfinite' : null);
       };
-      break;
-    }
-
-    case 'conv': {
-      const plate = new THREE.Mesh(new THREE.BoxGeometry(w, 0.06, d),
-        new THREE.MeshStandardMaterial({ color: 0x05060a, roughness: 0.9 }));
-      plate.position.y = base + 0.03;
-      group.add(plate);
-      pickables.push(plate);
-      // up to 8 feature-map tiles (16x16 thumbnails recorded per channel) in the front half, 2 rows x 4
-      const nT = 8, perRow = 4;
-      const tile = Math.min((w * 0.94) / perRow * 0.86, d * 0.21);
-      const tiles = [];
-      for (let i = 0; i < nT; i++) {
-        const tex = thumbTexture();
-        textures.push(tex);
-        const mat = rampMaterial(tex);
-        mat.uniforms.uGain.value = 0.5;                 // tiles are min-max normalised: keep white off the bloom
-        const m = new THREE.Mesh(new THREE.PlaneGeometry(tile, tile), mat);
-        m.rotation.x = -Math.PI / 2;
-        const row = Math.floor(i / perRow), col = i % perRow;
-        m.position.set(-w * 0.47 + (w * 0.94 / perRow) * (col + 0.5), base + 0.075, d * (0.12 + 0.24 * row));
-        m.visible = false;
-        group.add(m);
-        tiles.push({ mesh: m, tex });
-      }
-      // channel pillars behind the tiles (back half), same encoding as linear
-      const cols = Math.min(k, 32);
-      const field = new PillarField(k, { w: w * 0.94, d: d * 0.42, cz: -d * 0.24, y0: base + 0.06, cols, fill: 0.5 });
-      group.add(field.mesh);
-      pickables.unshift(field.mesh);
-      ticks.push((dt) => field.tick(dt));
-      update = (st, snap) => {
-        if (st?.unit_act) runMax.observe(st.unit_act);
-        field.set(st?.unit_act, runMax, snap);
-        const fm = st?.feature_maps;
-        if (!fm) return;            // payload trimmed (old frame) or not recorded: keep the last tiles
-        for (let i = 0; i < nT; i++) {
-          const t = tiles[i];
-          t.mesh.visible = i < fm.length && !!fm[i];
-          if (t.mesh.visible) { decodeB64Into(fm[i], t.tex.image.data); t.tex.needsUpdate = true; }
-        }
-      };
-      unitAt = (hit) => (hit.object === field.mesh ? unitFromInstance(hit.instanceId) : null);
       break;
     }
 
     case 'attention': {
-      const H = Math.max(1, node.meta?.n_heads ?? node.meta?.heads ?? node.n_units ?? 1);
+      const H = Math.max(1, node.meta?.n_heads ?? node.meta?.heads ?? 1);
       const R = Math.min(w * 0.36, 3.4);
-      // ring
+      const ringY = base + 0.92;                 // ring low in the box: threads hang below, arcs/tiles above
+      const parts = new THREE.Group();
+      group.add(parts);
       const ringPts = [];
-      for (let i = 0; i <= 96; i++) { const a = (i / 96) * Math.PI * 2; ringPts.push(Math.cos(a) * R, 0, Math.sin(a) * R); }
+      for (let i = 0; i <= 96; i++) { const a = (i / 96) * Math.PI * 2; ringPts.push(Math.cos(a) * R, ringY, Math.sin(a) * R); }
       const ringG = new THREE.BufferGeometry();
       ringG.setAttribute('position', new THREE.Float32BufferAttribute(ringPts, 3));
-      group.add(new THREE.Line(ringG, new THREE.LineBasicMaterial({ color: C.white, transparent: true, opacity: 0.35 })));
-      // hub: where the arcs land (the layer's output / residual read-out)
-      const hub = new THREE.Mesh(new THREE.OctahedronGeometry(0.16), new THREE.MeshBasicMaterial({ color: C.white }));
-      group.add(hub);
-      addHit(new THREE.CylinderGeometry(R + 0.5, R + 0.5, 0.2, 48));
+      parts.add(new THREE.Line(ringG, new THREE.LineBasicMaterial({ color: C.white, transparent: true, opacity: 0.35 })));
+      const hub = new THREE.Mesh(new THREE.OctahedronGeometry(0.14), new THREE.MeshBasicMaterial({ color: C.white }));
+      hub.position.y = ringY;
+      parts.add(hub);
 
       const heads = [];
-      const T = 7;                                      // chandelier threads per head
+      const T = 7;
+      const lenMax = (ringY - base - 0.04);      // threads stay inside the box
       const thrPos = new Float32Array(H * T * 6);
       const thrCol = new Float32Array(H * T * 6);
+      // constant sphere material: sharpness is encoded by radius only (no brightness channel)
+      const sMat = new THREE.MeshStandardMaterial({ color: 0x050505, emissive: COL.yellow.clone(), emissiveIntensity: 0.32, roughness: 0.35 });
+      const tileSize = Math.min(0.62, (2 * Math.PI * R) / H * 0.36);
       for (let hI = 0; hI < H; hI++) {
         const a = (hI / H) * Math.PI * 2 + Math.PI / 4;
         const hx = Math.cos(a) * R, hz = Math.sin(a) * R;
-        // sphere: radius = 0.12 + 0.45 * (1 - entropy)  (entropy normalised H/log S in [0,1])
-        const sMat = new THREE.MeshStandardMaterial({ color: 0x050505, emissive: COL.blue.clone(), emissiveIntensity: 1, roughness: 0.35 });
         const sphere = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), sMat);
-        sphere.position.set(hx, 0, hz);
+        sphere.position.set(hx, ringY, hz);
         sphere.userData.head = hI;
-        group.add(sphere);
+        parts.add(sphere);
         pickables.unshift(sphere);
         // pattern tile: the head's 16x16 attention map (rows = queries), billboarded above the head
         const tex = thumbTexture();
         textures.push(tex);
-        const tileMat = rampMaterial(tex, { billboard: true, size: Math.min(0.75, (2 * Math.PI * R) / H * 0.36) });
-        const tileM = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), tileMat);
-        tileM.position.set(hx, 1.25, hz);
+        const tileM = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), rampMaterial(tex, { billboard: true, size: tileSize, gain: 0.7 }));
+        tileM.position.set(hx, top - tileSize / 2 - 0.05, hz);
         tileM.visible = false;
         tileM.frustumCulled = false;
-        group.add(tileM);
+        parts.add(tileM);
         // arcs head -> hub, one per positional motif; opacity = attention mass on that motif
         const arcs = [];
-        [['diag', 0.55], ['prev', 0.95], ['first', 1.35]].forEach(([key, lift]) => {
-          const curve = new THREE.QuadraticBezierCurve3(
-            new THREE.Vector3(hx, 0, hz), new THREE.Vector3(hx * 0.5, lift, hz * 0.5), new THREE.Vector3(0, 0, 0));
-          const g = new THREE.BufferGeometry().setFromPoints(curve.getPoints(28));
+        [['diag', 0.25], ['prev', 0.42], ['first', 0.6]].forEach(([key, lift]) => {
+          const curve = new THREE.QuadraticBezierCurve3(new THREE.Vector3(hx, ringY, hz),
+            new THREE.Vector3(hx * 0.5, ringY + lift, hz * 0.5), new THREE.Vector3(0, ringY, 0));
           const mat = new THREE.LineBasicMaterial({ color: C.yellow, transparent: true, opacity: 0.1, depthWrite: false });
-          const line = new THREE.Line(g, mat);
-          group.add(line);
+          parts.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(curve.getPoints(28)), mat));
           arcs.push({ key, mat });
         });
-        // chandelier threads hanging from the ring around the head (alternating red / yellow)
         for (let t = 0; t < T; t++) {
           const ta = (t / T) * Math.PI * 2;
-          const tx = hx + Math.cos(ta) * 0.3, tz = hz + Math.sin(ta) * 0.3;
+          const tx = hx + Math.cos(ta) * 0.26, tz = hz + Math.sin(ta) * 0.26;
           const o = (hI * T + t) * 6;
-          thrPos[o] = tx; thrPos[o + 1] = 0; thrPos[o + 2] = tz;
-          thrPos[o + 3] = tx; thrPos[o + 4] = -0.3; thrPos[o + 5] = tz;
+          thrPos[o] = tx; thrPos[o + 1] = ringY; thrPos[o + 2] = tz;
+          thrPos[o + 3] = tx; thrPos[o + 4] = ringY - 0.1; thrPos[o + 5] = tz;
           const cc = t % 2 ? COL.yellow : COL.red;
           thrCol[o] = cc.r; thrCol[o + 1] = cc.g; thrCol[o + 2] = cc.b;
-          thrCol[o + 3] = cc.r * 0.15; thrCol[o + 4] = cc.g * 0.15; thrCol[o + 5] = cc.b * 0.15;   // fade to the tip
+          thrCol[o + 3] = cc.r * 0.15; thrCol[o + 4] = cc.g * 0.15; thrCol[o + 5] = cc.b * 0.15;
         }
-        heads.push({ sphere, sMat, tileM, tex, arcs, r: 0.3, rT: 0.3, len: 0.3, lenT: 0.3, phase: hI * 1.7 });
+        heads.push({ sphere, tileM, tex, arcs, r: 0.12, rT: 0.12, len: 0.1, lenT: 0.1, valid: false });
       }
       const thrG = new THREE.BufferGeometry();
       thrG.setAttribute('position', new THREE.BufferAttribute(thrPos, 3).setUsage(THREE.DynamicDrawUsage));
       thrG.setAttribute('color', new THREE.BufferAttribute(thrCol, 3));
-      thrG.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, -1, 0), R + 2.5);
-      const threads = new THREE.LineSegments(thrG, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.9, depthWrite: false }));
-      group.add(threads);
+      thrG.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), R + h);
+      parts.add(new THREE.LineSegments(thrG, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.9, depthWrite: false })));
 
-      ticks.push((dt, t) => {
-        const kk = 1 - Math.exp(-TWEEN_RATE * dt);
+      let animating = false;
+      const writeHeads = () => {
         for (let hI = 0; hI < H; hI++) {
           const hd = heads[hI];
-          hd.r += (hd.rT - hd.r) * kk;
           hd.sphere.scale.setScalar(hd.r);
-          hd.len += (hd.lenT - hd.len) * kk;
-          for (let tI = 0; tI < T; tI++) {
-            // thread length = 0.25 + 1.5 * sharpness; +-12 % breathing at 0.4 Hz (amplitude fixed, not data)
-            const o = (hI * T + tI) * 6;
-            thrPos[o + 4] = -hd.len * (1 + 0.12 * Math.sin(t * 2.5 + hd.phase + tI * 0.9));
-          }
+          for (let tI = 0; tI < T; tI++) thrPos[(hI * T + tI) * 6 + 4] = ringY - (hd.valid ? hd.len : 0);
         }
         thrG.attributes.position.needsUpdate = true;
-      });
-
-      update = (st, snap) => {
-        const at = st?.attn;
+      };
+      ticks.push((dt) => {
+        if (!animating) return;                  // idle: nothing re-uploaded
+        const kk = 1 - Math.exp(-TWEEN_RATE * dt);
+        let moving = false;
         for (let hI = 0; hI < H; hI++) {
           const hd = heads[hI];
-          const ent = at?.entropy?.[hI];
-          const sharp = finite(ent) ? clamp01(1 - ent) : 0;        // sharpness = 1 - normalised entropy
-          hd.rT = 0.12 + 0.45 * sharp;
-          hd.lenT = 0.25 + 1.5 * sharp;
-          hd.sMat.emissive.copy(COL.blue).lerp(COL.yellow, sharp);  // colour also follows sharpness
-          hd.sMat.emissiveIntensity = finite(ent) ? 0.35 + 0.65 * sharp : 0.1;
-          for (const arc of hd.arcs) {
-            const mass = at?.[arc.key]?.[hI];
-            arc.mat.opacity = finite(mass) ? 0.06 + 0.94 * clamp01(mass) : 0.04;
-          }
-          // pattern tile; a trimmed old frame (attn without patterns) keeps the last tile shown
-          const pat = at?.patterns?.[hI];
-          if (pat) { decodeB64Into(pat, hd.tex.image.data); hd.tex.needsUpdate = true; hd.tileM.visible = true; }
-          else if (!at) hd.tileM.visible = false;
-          if (snap) { hd.r = hd.rT; hd.len = hd.lenT; }
+          const dr = hd.rT - hd.r, dl = hd.lenT - hd.len;
+          if (Math.abs(dr) > 1e-3 || Math.abs(dl) > 1e-3) { hd.r += dr * kk; hd.len += dl * kk; moving = true; }
+          else { hd.r = hd.rT; hd.len = hd.lenT; }
         }
+        writeHeads();
+        animating = moving;
+      });
+
+      update = (st, snap, ctx) => {
+        const at = st?.attn;
+        const nd = unsupported ? 'unsupported' : !at ? 'nodata' : null;
+        setNoData(nd);
+        parts.visible = !nd;
+        if (nd) return;
+        const trimmed = !at.patterns;
+        for (let hI = 0; hI < H; hI++) {
+          const hd = heads[hI];
+          const ent = at.entropy?.[hI];
+          hd.valid = finite(ent);
+          hd.sphere.visible = hd.valid;
+          const sharp = hd.valid ? clamp01(1 - ent) : 0;          // sharpness = 1 - normalised entropy
+          hd.rT = 0.12 + 0.45 * sharp;                             // radius 0.12 + 0.45 * (1 - entropy)
+          hd.lenT = 0.06 + (lenMax - 0.06) * sharp;                // thread length grows with sharpness
+          for (const arc of hd.arcs) {
+            const mass = at[arc.key]?.[hI];
+            arc.mat.opacity = finite(mass) ? 0.06 + 0.94 * clamp01(mass) : 0;
+          }
+          const pat = at.patterns?.[hI];
+          hd.tileM.visible = !!pat;                                 // trimmed -> hidden, never stale
+          if (pat) { decodeB64Into(pat, hd.tex.image.data); hd.tex.needsUpdate = true; }
+        }
+        if (snap) { for (const hd of heads) { hd.r = hd.rT; hd.len = hd.lenT; } writeHeads(); animating = false; } else animating = true;
+        setNote(st.nonfinite ? 'nonfinite' : trimmed && ctx?.trimmed?.payload ? 'thumbsTrimmed' : null);
       };
       unitAt = (hit) => (hit.object.userData.head ?? null);
       break;
     }
 
     case 'embedding': {
-      // dark-blue plate + lattice of cubes; cube brightness = norm(unit_act) (running max)
-      const plate = new THREE.Mesh(new THREE.BoxGeometry(w, 0.08, d),
+      // dark-blue plate + lattice of cubes; cube colour = unit_act / run max (constant cube size)
+      const plate = new THREE.Mesh(new THREE.BoxGeometry(w * 0.99, 0.08, d * 0.99),
         new THREE.MeshStandardMaterial({ color: COL.deepBlue, emissive: COL.deepBlue, emissiveIntensity: 0.6, roughness: 0.8 }));
       plate.position.y = base + 0.04;
       group.add(plate);
-      pickables.push(plate);
       const n = Math.min(k, 128);
-      const g = Math.ceil(Math.sqrt(n));
-      const cell = (w * 0.9) / g;
-      const size = cell * 0.48;
-      const cubes = new THREE.InstancedMesh(pillarGeometry(), new THREE.MeshBasicMaterial({ vertexColors: true }), n);
-      for (let i = 0; i < n; i++) {
-        _p.set(-w * 0.45 + cell * ((i % g) + 0.5), base + 0.08, -d * 0.45 + cell * (Math.floor(i / g) + 0.5));
-        _s.set(size, size, size);
-        _m.compose(_p, _q.identity(), _s);
-        cubes.setMatrixAt(i, _m);
-        cubes.setColorAt(i, COL.deepBlue);
-      }
-      cubes.computeBoundingSphere();
-      group.add(cubes);
-      pickables.unshift(cubes);
-      update = (st) => {
-        const ua = st?.unit_act;
-        if (ua) runMax.observe(ua);
-        for (let i = 0; i < n; i++) {
-          const v = ua && i < ua.length ? ua[i] : NaN;
-          const a = runMax.norm(v);
-          if (!(v >= DEAD_EPS)) _c.copy(COL.grey).multiplyScalar(0.5);
-          else { _c.copy(COL.deepBlue).lerp(COL.blue, clamp01(a * 1.3)); if (a > 0.8) _c.lerp(COL.white, (a - 0.8) / 0.2 * 0.6); }
-          cubes.setColorAt(i, _c);
-        }
-        cubes.instanceColor.needsUpdate = true;
+      const G = grid(n, w * 0.9, d * 0.9);
+      const size = Math.min(G.cell * 0.48, top - 0.04 - (base + 0.08));
+      const field = new UnitField(n, G.x, G.z, { y0: base + 0.08, hMin: size, hMax: size, foot: size, fixedH: size });
+      field.meshes.forEach((m) => group.add(m));
+      pickables.unshift(field.pillars, field.cages, field.caps);
+      deadAlertTarget = field;
+      update = (st, snap, ctx) => {
+        const nd = unitState(st, ctx);
+        setNoData(nd);
+        field.setVisible(!nd);
+        if (nd) return;
+        field.set(st.unit_act, ctx?.unitMax ?? 0, !!st.nonfinite, true);
+        setNote(st.nonfinite ? 'nonfinite' : null);
       };
-      unitAt = (hit) => (hit.object === cubes ? unitFromInstance(hit.instanceId) : null);
+      unitAt = (hit) => (field.meshes.includes(hit.object) ? unitFromInstance(hit.instanceId) : null);
       break;
     }
 
     default: {
-      // pool / other: wireframe box (no per-unit stats are drawn for these kinds)
+      // pool / other: wireframe box; no per-unit statistics are drawn for these kinds
       const inner = new THREE.LineSegments(
         new THREE.WireframeGeometry(new THREE.BoxGeometry(w * 0.7, h * 0.7, d * 0.7, 2, 1, 2)),
         new THREE.LineBasicMaterial({ color: node.kind === 'pool' ? C.white : C.grey, transparent: true, opacity: 0.35 }));
       group.add(inner);
-      addHit(new THREE.BoxGeometry(w, h, d));
-      update = (st) => { inner.material.opacity = st ? 0.45 : 0.18; };   // dimmed when the layer has no stats
+      update = (st) => {
+        const nd = unsupported ? 'unsupported' : !st ? 'nodata' : null;
+        setNoData(nd);
+        inner.material.opacity = nd ? 0.12 : 0.4;
+        if (!nd) setNote(st.nonfinite ? 'nonfinite' : null);
+      };
     }
   }
 
   // ---------------------------------------------------------------------------------------------
-  // selection / alert state of the outline
   let selected = false, hover = false, alert = null;
   const restyle = () => {
-    if (alert) return;                                // tick() drives the alert pulse
-    outline.material.color.set(selected ? C.yellow : C.white);
-    outline.material.opacity = selected ? 1 : hover ? 0.6 : 0.25;
+    if (alert) return;                          // tick() drives the alert pulse
+    const m = outline.material;
+    m.color.set(selected ? C.yellow : C.white);
+    m.opacity = selected ? 1 : hover ? 0.6 : 0.25;
+    dashed.material.color.set(selected ? C.yellow : C.white);
+    dashed.material.opacity = selected ? 0.9 : hover ? 0.5 : 0.22;
   };
 
   return {
     group,
     pickables,
-    /** stats: LayerStats for this layer at the cursor (or undefined). frameDelta: cursor steps moved;
-     *  |delta| === 1 animates (play / live), anything else snaps (scrub jump, first load). */
-    update(stats, frameDelta = 0) { update(stats, Math.abs(frameDelta) !== 1); },
+    /** stats: LayerStats at the cursor (or undefined). frameDelta: cursor steps moved; |delta| === 1
+     *  animates (play / live), anything else snaps. ctx: see header. */
+    update(stats, frameDelta = 0, ctx = null) { update(stats, Math.abs(frameDelta) !== 1, ctx); },
     setSelected(on) { selected = !!on; restyle(); },
     setHover(on) { hover = !!on; restyle(); },
-    /** kind: one of dead/saturated/vanishing_grad/exploding_grad/stalled/loss_spike, or null */
-    setAlert(kind) { alert = kind || null; if (!alert) restyle(); },
+    /** kind: dead/saturated/vanishing_grad/exploding_grad/stalled/loss_spike, or null */
+    setAlert(kind) {
+      alert = kind || null;
+      deadAlertTarget?.setDeadAlert(alert === 'dead');
+      if (!alert) restyle();
+    },
     unitAt(hit) { return unitAt(hit); },
     tick(dt, t) {
       for (let i = 0; i < ticks.length; i++) ticks[i](dt, t);
       if (alert) {
-        outline.material.color.copy(COL.red);
-        outline.material.opacity = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(t * 6.0));
+        const a = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(t * 6.0));
+        outline.material.color.copy(COL.red); outline.material.opacity = a;
+        dashed.material.color.copy(COL.red); dashed.material.opacity = a;
       }
     },
     dispose() {
       disposeTree(group);
       for (const t of textures) t.dispose();
+      labelTex.dispose();
     },
   };
 }

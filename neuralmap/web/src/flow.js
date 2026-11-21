@@ -5,8 +5,8 @@
 //   particles    one preallocated Points pool (additive, fixed pixel size):
 //                forward  = yellow, src -> dst, count ∝ log(1 + mean |act| of the source layer)
 //                backward = red,    dst -> src, brightness and count ∝ normalised log10 grad_norm
-// Pulses are triggered by the caller once per new frame (live) or per replay step; tick() only moves
-// existing particles and never allocates.
+// Pulses are triggered by the caller only when pulse.js shouldPulse() allows it (one new live frame or
+// one replay step); tick() only moves existing particles and never allocates.
 
 import * as THREE from 'three';
 import { C } from './theme.js';
@@ -113,8 +113,6 @@ export class SignalFlow {
     }));
     this.points.frustumCulled = false;
     this.root.add(this.points);
-
-    this._gLo = Infinity; this._gHi = -Infinity;   // running range of log10 grad_norm over all layers
   }
 
   _spawn(edgeIndex, dir, kind, bright, delay) {
@@ -147,24 +145,30 @@ export class SignalFlow {
   }
 
   /** Backward pass: red particles dst -> src. Brightness and count ∝ log10 grad_norm normalised by the
-   *  run's observed range across layers; a vanishing gradient therefore sends few, dim particles.
-   *  The gradient of the edge = grad_norm of its src layer (the parameters the signal arrives at),
-   *  falling back to dst for parameter-free layers. */
-  pulseBackward(frame) {
+   *  run's log10 grad_norm range across layers (Store.runStats: gradLogLo/Hi over all loaded frames, so
+   *  a replay step looks the same however often it is revisited); a vanishing gradient therefore sends
+   *  few, dim particles. The gradient of the edge = grad_norm of its src layer (the parameters the
+   *  signal arrives at), falling back to dst for parameter-free layers. */
+  pulseBackward(frame, runStats = null) {
     const L = frame?.layers;
     if (!L) return;
-    for (const st of Object.values(L)) {
-      const g = st?.grad_norm;
-      if (g > 0 && Number.isFinite(g)) { const lg = Math.log10(g); if (lg < this._gLo) this._gLo = lg; if (lg > this._gHi) this._gHi = lg; }
+    let lo = runStats?.gradLogLo, hi = runStats?.gradLogHi;
+    if (!(Number.isFinite(lo) && Number.isFinite(hi))) {          // no store range: this frame's own
+      lo = Infinity; hi = -Infinity;
+      for (const st of Object.values(L)) {
+        const g = st?.grad_norm;
+        if (g > 0 && Number.isFinite(g)) { const lg = Math.log10(g); if (lg < lo) lo = lg; if (lg > hi) hi = lg; }
+      }
+      if (!Number.isFinite(lo)) return;
     }
-    const span = Math.max(this._gHi - this._gLo, 1e-6);
+    const span = Math.max(hi - lo, 1e-6);
     const maxDepth = this.layout.order.length;
     for (let e = 0; e < this.edges.length; e++) {
       const E = this.edges[e];
       let g = L[E.src]?.grad_norm;
       if (!(g > 0)) g = L[E.dst]?.grad_norm;
       if (!(g > 0 && Number.isFinite(g))) continue;
-      const a = Math.min(1, Math.max(0, (Math.log10(g) - this._gLo) / span));
+      const a = Math.min(1, Math.max(0, (Math.log10(g) - lo) / span));
       const n = Math.round(3 * a);                   // 0 particles for the weakest gradients
       const bright = (0.12 + 0.88 * a) * (E.kind === 'skip' ? 0.5 : 1);
       for (let j = 0; j < Math.max(n, a > 0.05 ? 1 : 0); j++) {

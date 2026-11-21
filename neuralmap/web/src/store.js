@@ -3,7 +3,7 @@
 //   'frame'  detail: {frame, live}   ONE frame appended by addFrame() (live stream). Animations such as
 //                                    signal-flow pulses should react to this event only, when detail.live.
 //   'frames' detail: {added, total}  a bulk load / gap fill via setFrames(): no per-frame animation
-//   'cursor' detail: {cursor, frame, follow, source}
+//   'cursor' detail: {cursor, prev, frame, follow, source}  (pulse.js decides which moves animate)
 //            source: 'user' (setCursor: scrub / replay play), 'live' (followed a new live frame),
 //                    'bulk' (setFrames), 'replace' (the frame under the cursor was replaced),
 //                    'follow' (setFollow jumped to the newest frame)
@@ -44,6 +44,42 @@ export class Store extends EventTarget {
                                     // frames in place (append / overwrite / splice) so held views stay live
     this._trimPayload = 0;          // next frame index whose heavy payload may be trimmed
     this._trimUnits = 0;            // next frame index whose unit_act may be trimmed
+    // Run-wide normalisers, updated at insert from every loaded frame (before any trimming).
+    // Replay: everything is loaded first, so a frame always renders the same. Live: monotone growth.
+    this.runStats = {
+      unitMax: new Map(),       // layer -> max unit_act (per-unit mean |act|) over all loaded frames
+      meanAbsMax: new Map(),    // layer -> max over frames of mean(unit_act)  (layer mean |act|)
+      meanAbsMaxAll: 0,         // max of meanAbsMax over layers
+      gradLogLo: Infinity,      // min / max log10 grad_norm over all layers and frames
+      gradLogHi: -Infinity,
+    };
+  }
+
+  _observe(f) {
+    const R = this.runStats;
+    for (const [id, st] of Object.entries(f.layers ?? {})) {
+      if (!st) continue;
+      const ua = st.unit_act;
+      if (ua && ua.length) {
+        let mx = R.unitMax.get(id) ?? 0, sum = 0, n = 0;
+        for (let i = 0; i < ua.length; i++) {
+          const v = ua[i];
+          if (Number.isFinite(v)) { if (v > mx) mx = v; sum += v; n++; }
+        }
+        R.unitMax.set(id, mx);
+        if (n) {
+          const m = sum / n;
+          if (m > (R.meanAbsMax.get(id) ?? 0)) R.meanAbsMax.set(id, m);
+          if (m > R.meanAbsMaxAll) R.meanAbsMaxAll = m;
+        }
+      }
+      const g = st.grad_norm;
+      if (g > 0 && Number.isFinite(g)) {
+        const lg = Math.log10(g);
+        if (lg < R.gradLogLo) R.gradLogLo = lg;
+        if (lg > R.gradLogHi) R.gradLogHi = lg;
+      }
+    }
   }
 
   _emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
@@ -96,6 +132,7 @@ export class Store extends EventTarget {
   _insert(f) {
     if (!f || typeof f.step !== 'number') return null;
     this._compact(f);
+    this._observe(f);
     const fr = this.frames;
     const last = fr[fr.length - 1];
     if (!last || f.step > last.step) {

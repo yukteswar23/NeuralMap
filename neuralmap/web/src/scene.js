@@ -666,7 +666,7 @@ export class AtlasScene {
     const worldPerPx = (2 * this._viewHalf) / (zoom * this._h);
     for (const l of this._labels) {
       const hgt = l.px * worldPerPx * (l.sprite.userData.capRatio ?? 1);   // l.px = cap height in CSS px
-      l.sprite.scale.set(hgt * l.aspect, hgt, 1);
+      l.sprite.scale.set(hgt * (l.sprite.userData.aspect ?? l.aspect), hgt, 1);
     }
   }
 }
