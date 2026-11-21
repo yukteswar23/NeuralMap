@@ -143,11 +143,14 @@ class Analyzer:
                             "evidence": f"no attention statistics recorded; dead={s.dead_frac:.0%}"}
             elif kind == "attention":
                 heads = [self._head_role(s.attn, h) for h in range(len(s.attn["entropy"]))]
-                counts = Counter(h["role"] for h in heads)
-                top = max(counts.values())
-                common = next(h["role"] for h in heads if counts[h["role"]] == top)
+                counts = Counter(h["role"] for h in heads)  # insertion order = first head with each role
+                # a single specialised head is more informative than a majority of "mixed" ones
+                named = {r: c for r, c in counts.items() if r != "mixed head"} or counts
+                top = max(named.values())
+                common = next(r for r, c in named.items() if c == top)
                 out[lid] = {"role": f"attention: {common}", "hypothesis": True,
-                            "evidence": f"{top} of {len(heads)} heads: {common}", "heads": heads}
+                            "evidence": f"{len(heads)} heads: " + ", ".join(f"{c} {r}" for r, c in counts.items()),
+                            "heads": heads}
             else:
                 out[lid] = {"role": f"healthy {kind}", "hypothesis": False,
                             "evidence": f"dead={s.dead_frac:.0%}, grad={_fmt(s.grad_norm)}, upd={_fmt(s.update_ratio)}"}

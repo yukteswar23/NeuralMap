@@ -161,3 +161,16 @@ def test_every_role_has_evidence_and_flag():
     for lid, r in an.roles().items():
         assert r["evidence"], lid
         assert r["hypothesis"] is (lid == "att"), lid
+
+
+def test_specialised_head_outranks_mixed_majority():
+    attn = {"patterns": [], "entropy": [0.6, 0.05, 0.6, 0.6], "diag": [0.1] * 4,
+            "prev": [0.1, 0.97, 0.1, 0.1], "first": [0.0] * 4}
+    an = Analyzer(G)
+    an.update(frame(0, att=st(attn=attn)))
+    r = an.roles()["att"]
+    assert r["role"] == "attention: previous-token head" and r["hypothesis"]
+    assert r["evidence"] == "4 heads: 3 mixed head, 1 previous-token head"
+    attn["prev"] = [0.1] * 4; attn["entropy"] = [0.6] * 4
+    an.update(frame(1, att=st(attn=attn)))
+    assert an.roles()["att"]["role"] == "attention: mixed head"
