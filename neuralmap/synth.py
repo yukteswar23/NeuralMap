@@ -17,6 +17,7 @@ from .protocol import Edge, Frame, Graph, LayerNode, LayerStats, encode_u8_16x16
 D_MODEL, N_HEADS, D_MLP, VOCAB, SEQ, N_BLOCKS = 64, 4, 256, 65, 32, 2
 MAX_SAMPLED = 128
 DEAD_LAYER = "blocks.0.mlp.fc1"
+DEAD_ONSET = 200  # step after which DEAD_LAYER units start dying
 VANISH_LAYER = "embed"
 HEAD_KINDS = ("diagonal", "previous-token", "first-token", "uniform")
 CORPUS = ("First Citizen: Before we proceed any further, hear me speak. "
@@ -102,8 +103,31 @@ def _topk(graph: Graph, rng, steps: int) -> dict:
     return out
 
 
-def synth_run(run_dir: Path, steps: int = 400, every: int = 10, seed: int = 0) -> Path:
-    """Write a complete synthetic run directory and return it."""
+def _scaled_widths(graph: Graph, neurons: int) -> dict[str, int]:
+    """Census width per layer, scaled from the graph's feature widths so the total is exactly neurons."""
+    base = {n.id: n.out_shape[-1] for n in graph.nodes}
+    if neurons < len(base):
+        raise ValueError(f"--neurons must be at least the number of layers ({len(base)})")
+    factor = neurons / sum(base.values())
+    widths = {k: max(1, int(round(v * factor))) for k, v in base.items()}
+    widest = max(widths, key=widths.get)
+    widths[widest] += neurons - sum(widths.values())
+    return widths
+
+
+def _census_steps(frame_steps: list[int], count: int = 5) -> list[int]:
+    """`count` frame steps spread evenly over the run, ending at the last frame."""
+    count = min(count, len(frame_steps))
+    return [frame_steps[round((i + 1) * len(frame_steps) / count) - 1] for i in range(count)]
+
+
+def synth_run(run_dir: Path, steps: int = 400, every: int = 10, seed: int = 0,
+              neurons: int | None = None) -> Path:
+    """Write a complete synthetic run directory and return it.
+
+    With `neurons`, also write a synthetic neuron census (layer widths scaled so the census has
+    exactly that many neurons) at 5 evenly spaced steps.
+    """
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
@@ -120,8 +144,8 @@ def synth_run(run_dir: Path, steps: int = 400, every: int = 10, seed: int = 0) -
         layers = {}
         for n in graph.nodes:
             dead = 0.02 + 0.01 * rng.random()
-            if n.id == DEAD_LAYER and step > 200:
-                dead = min(0.8, 0.02 + 0.78 * (step - 200) / 100)
+            if n.id == DEAD_LAYER and step > DEAD_ONSET:
+                dead = min(0.8, 0.02 + 0.78 * (step - DEAD_ONSET) / 100)
             std = 1.0 if n.kind == "norm" else 0.6 + 0.8 * prog + 0.05 * rng.random()
             mean = 0.0 if n.kind == "norm" else (0.15 if n.kind == "activation" else 0.02 * rng.normal())
             hist, edges = _hist(rng, mean, std, n.kind)
@@ -150,4 +174,8 @@ def synth_run(run_dir: Path, steps: int = 400, every: int = 10, seed: int = 0) -
             fh.write(json.dumps(to_dict(f), allow_nan=False) + "\n")
     (run_dir / "topk.json").write_text(json.dumps(_topk(graph, rng, steps)), encoding="utf-8")
     (run_dir / "roles.json").write_text(json.dumps(analyzer.roles(), indent=2), encoding="utf-8")
+    if neurons is not None:
+        from .census.synth import synth_census
+        synth_census(run_dir, to_dict(graph), _census_steps([f.step for f in frames]),
+                     _scaled_widths(graph, neurons), seed=seed)
     return run_dir

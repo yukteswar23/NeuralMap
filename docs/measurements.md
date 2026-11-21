@@ -130,7 +130,10 @@ reports cite it. A metric not listed here is not shown.
 ## cluster stability
 
 - **Definition.** Jaccard index between a cluster's members and its matched cluster in the
-  previous census; silhouette on a 2 000-neuron sample is reported alongside.
+  previous census, counted over neurons present in both censuses (matched by canonical id); null
+  for the first census and 0 for a cluster with no match. Silhouette (Euclidean, in E32) is the
+  mean over the cluster's members in a seeded stratified sample of about 2 000 neurons (each
+  cluster contributes at least min(size, 20) members) and is reported alongside.
 - **Units.** Jaccard and silhouette are dimensionless ([0, 1] and [−1, 1]).
 - **Probe dependence.** Probe-conditioned.
 - **Aggregation.** Per cluster, between consecutive stored censuses.
@@ -139,8 +142,13 @@ reports cite it. A metric not listed here is not shown.
 
 ## trustworthiness
 
-- **Definition.** Trustworthiness (k = 10) of the 3-D layout relative to E32, Euclidean, on
-  2 000 sampled neurons. Shown as a diagnostic, not a guarantee.
+- **Definition.** Trustworthiness (k = 10) of the unaligned 3-D layout relative to E32,
+  Euclidean, on 2 000 seeded sampled non-constant neurons (Venna and Kaski; neighbour ranks
+  computed within the sample). Shown as a diagnostic, not a guarantee. The 3-D layout is 4 096
+  seeded landmarks placed by unweighted SMACOF (stress majorisation, stopped when stress falls
+  by less than 1e-5 relative per sweep, at most 300 sweeps), other neurons at the
+  inverse-distance-weighted mean of their 8 nearest landmarks plus seeded jitter. Measured on
+  this machine (8 threads, OpenBLAS): 100 000 × 64 fingerprints lay out in about 20 s.
 - **Units.** Dimensionless, [0, 1] (1 = 3-D neighbourhoods contain no intruders).
 - **Probe dependence.** Probe-conditioned (via the fingerprint).
 - **Aggregation.** Over the sample; one value per census in `diagnostics`.
@@ -157,7 +165,9 @@ reports cite it. A metric not listed here is not shown.
 - **Units.** Layout units (dimensionless).
 - **Probe dependence.** Probe-conditioned.
 - **Aggregation.** Per neuron; RMS over aligned neurons.
-- **Failure modes.** Zero (no previous census) for the first census. Layout randomness
+- **Failure modes.** Zero (no previous census) for the first census; NaN for neurons without a
+  counterpart in the previous census (they are transformed with the fitted alignment but not
+  used to fit it, and neither are constant neurons). Layout randomness
   (landmarks, jitter) adds residual unrelated to learning. Thinned censuses compare non-adjacent
   steps.
 

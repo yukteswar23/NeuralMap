@@ -104,6 +104,8 @@ def _cmd_demo(a) -> int:
 def _cmd_synth(a) -> int:
     from .synth import synth_run
     kwargs = {} if a.steps is None else {"steps": a.steps}
+    if a.neurons is not None:
+        kwargs["neurons"] = a.neurons
     print(synth_run(Path(a.out_dir), every=a.every, **kwargs))
     return 0
 
@@ -155,6 +157,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("out_dir")
     p.add_argument("--steps", type=int)
     p.add_argument("--every", type=int, default=10)
+    p.add_argument("--neurons", type=int, help="also write a synthetic neuron census of about N neurons")
     p.set_defaults(fn=_cmd_synth)
 
     p = sub.add_parser("runs", help="list recorded runs, newest first")
