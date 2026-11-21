@@ -202,3 +202,15 @@ def test_head_roles_are_hypotheses():
     an.update(frame(0))
     heads = an.roles()["att"]["heads"]
     assert heads and all(h["hypothesis"] is True for h in heads)
+
+
+def test_layer_over_dead_threshold_is_dying_not_healthy():
+    an = Analyzer(G)
+    an.update(frame(0, a=st(dead=0.8)))
+    an.update(frame(1, a=st(dead=0.8)))
+    r = an.roles()["a"]
+    assert r["role"].startswith("dying") and "2 of 5" in r["evidence"]
+    sat = st()
+    sat.sat_frac = 0.9
+    an.update(frame(2, a=sat))
+    assert an.roles()["a"]["role"].startswith("saturating")

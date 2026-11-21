@@ -25,3 +25,4 @@ neuralmap = ["web/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["slow: long-running benchmark, run with NM_SLOW=1"]
