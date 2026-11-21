@@ -12,10 +12,19 @@ import { C, CSS, FONT } from './theme.js';
 
 const ISO_DIR = new THREE.Vector3(1, 0.82, 1).normalize();
 const CAM_DIST = 400;
-const BLOOM = { strength: 0.9, radius: 0.4, threshold: 0.15 };
+// Bloom only above the ramp's ice-white stop (luminance ~0.5): the deep-blue -> blue part of the unit
+// ramp stays crisp and readable, the high activations (ice -> yellow) and the particles glow. A low
+// threshold summed the glow of hundreds of dense pillars to white and erased the colour encoding.
+// Per-mip weights (finest -> coarsest) with radius 0: the coarse mips are what spread a coloured fog
+// over the black field around bright layers, so they are almost off and the glow stays on the pillar.
+const BLOOM = { strength: 0.75, radius: 0, threshold: 0.5, factors: [1.0, 0.7, 0.35, 0.1, 0.02] };
 // The PiP magnifies one layer to fill its viewport, so the same bloom would wash its background; use a
 // tighter, weaker glow there so the field stays black.
-const PIP_BLOOM = { strength: 0.45, radius: 0.15, threshold: 0.3 };
+const PIP_BLOOM = { strength: 0.4, radius: 0, threshold: 0.6, factors: [1.0, 0.6, 0.2, 0.05, 0.0] };
+// Horizontal room (CSS px) kept beside the fitted tower: layer labels and notes hang off its left side,
+// the depth ruler off its right. The view is shifted so the tower sits centred between the two. On a
+// narrow canvas (inspector open on a small screen) the margins shrink with it.
+const FIT_MARGIN = { left: 210, right: 90, maxFrac: 0.4 };
 const LABEL_PX = 9;           // on-screen height (CSS px) of ruler label sprites, independent of zoom
 const PIP_FRACTION = 0.3;     // PiP width as a fraction of the viewport width
 const PIP_ASPECT = 4 / 3;
@@ -185,6 +194,7 @@ export class AtlasScene {
     if (clearColor !== null) { pass.clearColor = new THREE.Color(clearColor); pass.clearAlpha = 1; }
     composer.addPass(pass);
     const bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), b.strength, b.radius, b.threshold);
+    if (b.factors) bloom.compositeMaterial.uniforms.bloomFactors.value = b.factors;
     composer.addPass(bloom);
     if (camera === this.camera) composer.addPass(new LabelPass(this.scene, camera));   // no labels in the PiP
     composer.addPass(new OutputPass());
@@ -280,12 +290,27 @@ export class AtlasScene {
     this.camera.position.copy(centre).addScaledVector(ISO_DIR, CAM_DIST);
     this.camera.lookAt(centre);
     this.camera.updateMatrixWorld(true);
-    const { ex, ey } = this._extents(this.camera, min, max, centre);
-    const aspect = this._w / this._h;
-    this._viewHalf = Math.max(ey, ex / aspect) * 1.12;
+    this._fitExt = this._extents(this.camera, min, max, centre);
+    this._fitHalf();
     this.camera.zoom = 1;
     this._applyFrustum();
     this.controls.update();
+  }
+
+  /** Base frustum half-height that shows the fitted tower (+ label / ruler margins) in the current
+   *  canvas. Re-run on every resize, so opening the inspector (a narrower canvas) zooms the tower out to
+   *  fit instead of clipping it; the user's own zoom (camera.zoom) and pan are kept on top of it. */
+  _fitHalf() {
+    if (!this._fitExt) return;
+    const { ex, ey } = this._fitExt;
+    const w = this._w, h = this._h;
+    const k = Math.min(1, (FIT_MARGIN.maxFrac * w) / (FIT_MARGIN.left + FIT_MARGIN.right));
+    const left = FIT_MARGIN.left * k, right = FIT_MARGIN.right * k;
+    const usable = w - left - right;
+    this._viewHalf = Math.max(ey * 1.12, (ex * 1.04 * h) / usable);   // 2ex world units in `usable` px
+    // frustum shift (world units) that moves the tower right by (left - right) / 2 px at zoom 1
+    const wpp = (2 * this._viewHalf) / h;
+    this._shiftX = ((left - right) / 2) * wpp;
   }
 
   /** Re-measure the canvas. The only place that reads layout from the DOM; everything else uses the cache. */
@@ -304,6 +329,7 @@ export class AtlasScene {
     this._pip = { x: w - pw - this.pipInsets.right, y: this.pipInsets.bottom, w: pw, h: ph };
     this.pipComposer.setPixelRatio(pr);
     this.pipComposer.setSize(pw, ph);
+    this._fitHalf();
     this._applyFrustum();
     this._layoutPipFrame();
     this._labelKey = '';
@@ -345,7 +371,8 @@ export class AtlasScene {
   _applyFrustum() {
     const a = this._w / this._h;
     const v = this._viewHalf;
-    Object.assign(this.camera, { left: -v * a, right: v * a, top: v, bottom: -v });
+    const sx = this._shiftX ?? 0;
+    Object.assign(this.camera, { left: -v * a - sx, right: v * a - sx, top: v, bottom: -v });
     this.camera.updateProjectionMatrix();
   }
 
@@ -644,6 +671,10 @@ export class AtlasScene {
     if (this.stage.visible) { this.stage.visible = false; hidden.push(this.stage); }
     if (this.fx.visible) { this.fx.visible = false; hidden.push(this.fx); }
     for (const [id, e] of this.layers) if (id !== sel && e.object.visible) { e.object.visible = false; hidden.push(e.object); }
+    // the PiP frame already marks the selection: a bright yellow outline would bloom over the magnified
+    // layer and tint the whole view olive, so the glyph draws a neutral outline for this pass
+    const pipStyle = this.layers.get(sel)?.object.userData.pipStyle;
+    pipStyle?.(true);
 
     const r = this.renderer;
     r.setViewport(p.x, p.y, p.w, p.h);
@@ -652,6 +683,7 @@ export class AtlasScene {
     this.pipComposer.render(dt);
     r.setScissorTest(false);
     r.setViewport(0, 0, this._w, this._h);
+    pipStyle?.(false);
 
     for (let i = 0; i < hidden.length; i++) hidden[i].visible = true;
     hidden.length = 0;

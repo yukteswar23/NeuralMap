@@ -669,13 +669,26 @@ export function createGlyph(node, box) {
 
   // ---------------------------------------------------------------------------------------------
   let selected = false, hover = false, alert = null;
+  // PiP pass (AtlasScene._renderPip): neutral outline, then restore whatever the main view shows
+  const saved = { oc: new THREE.Color(), oo: 0, dc: new THREE.Color(), do: 0 };
+  group.userData.pipStyle = (on) => {
+    const om = outline.material, dm = dashed.material;
+    if (on) {
+      saved.oc.copy(om.color); saved.oo = om.opacity; saved.dc.copy(dm.color); saved.do = dm.opacity;
+      om.color.copy(COL.white); om.opacity = 0.3; dm.color.copy(COL.white); dm.opacity = 0.3;
+    } else {
+      om.color.copy(saved.oc); om.opacity = saved.oo; dm.color.copy(saved.dc); dm.opacity = saved.do;
+    }
+  };
   const restyle = () => {
     if (alert) return;                          // tick() drives the alert pulse
     const m = outline.material;
+    // outline luminance stays under the bloom threshold (scene.js BLOOM): a glowing selection box would
+    // haze the whole view yellow; at 0.6 opacity the yellow still reads as the selection colour
     m.color.set(selected ? C.yellow : C.white);
-    m.opacity = selected ? 1 : hover ? 0.6 : 0.25;
+    m.opacity = selected ? 0.6 : hover ? 0.5 : 0.25;
     dashed.material.color.set(selected ? C.yellow : C.white);
-    dashed.material.opacity = selected ? 0.9 : hover ? 0.5 : 0.22;
+    dashed.material.opacity = selected ? 0.6 : hover ? 0.45 : 0.22;
   };
 
   return {
