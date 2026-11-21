@@ -2,7 +2,8 @@
 //   spine        vertical tube through the layer centres (the forward data path / residual stream)
 //   data edges   straight curves between connected layers (particles ride these)
 //   skip edges   arcs bulging +X, yellow, opacity .5
-//   particles    one preallocated Points pool (additive, fixed pixel size):
+//   particles    one preallocated Points pool (fixed pixel size, drawn over the glyphs: a bright core in a
+//                dark halo, so a pulse reads on dense bright pillars as well as on the black field):
 //                forward  = yellow, src -> dst, count ∝ log(1 + mean |act| of the source layer)
 //                backward = red,    dst -> src, brightness and count ∝ normalised log10 grad_norm
 // Pulses are triggered by the caller only when pulse.js shouldPulse() allows it (one new live frame or
@@ -15,25 +16,42 @@ const POOL = 4096;
 const LUT = 48;                 // samples per curve (arc-length uniform)
 const SPEED = 9.0;              // world units / s
 const WAVE = 0.07;              // s of delay per tower step, so a pulse travels as a wave
-const PX = 5;                   // particle size in CSS px (sizeAttenuation off)
+const PX = 12;                  // particle sprite size in CSS px incl. its dark halo (core ~ 5.5 px)
+const CORE_GAIN = 1.7;          // core colour overdrive: above the bloom threshold, so pulses glow
 
 const yellow = new THREE.Color(C.yellow);
 const red = new THREE.Color(C.red);
 
-function dotTexture() {
-  const s = 64;
-  const c = document.createElement('canvas');
-  c.width = c.height = s;
-  const g = c.getContext('2d');
-  const grd = g.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
-  grd.addColorStop(0, 'rgba(255,255,255,1)');
-  grd.addColorStop(0.35, 'rgba(255,255,255,0.85)');
-  grd.addColorStop(1, 'rgba(255,255,255,0)');
-  g.fillStyle = grd;
-  g.fillRect(0, 0, s, s);
-  const t = new THREE.CanvasTexture(c);
-  t.colorSpace = THREE.SRGBColorSpace;
-  return t;
+/** Particle material: per-particle colour and alpha; a disc with a saturated core and a dark halo. Not
+ *  depth-tested: pulses travel the spine through the middle of dense layers and must stay visible. */
+function particleMaterial(pixelRatio) {
+  return new THREE.ShaderMaterial({
+    uniforms: { uSize: { value: PX * pixelRatio }, uGain: { value: CORE_GAIN } },
+    vertexShader: /* glsl */`
+      uniform float uSize;
+      attribute vec3 color;
+      attribute float alpha;
+      varying vec3 vColor;
+      varying float vAlpha;
+      void main() {
+        vColor = color;
+        vAlpha = alpha;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = alpha > 0.0 ? uSize : 0.0;
+      }`,
+    fragmentShader: /* glsl */`
+      uniform float uGain;
+      varying vec3 vColor;
+      varying float vAlpha;
+      void main() {
+        float r = length(gl_PointCoord * 2.0 - 1.0);
+        if (r > 1.0) discard;
+        float core = 1.0 - smoothstep(0.34, 0.48, r);
+        float halo = 1.0 - smoothstep(0.7, 1.0, r);
+        gl_FragColor = vec4(vColor * uGain * core, vAlpha * max(core, 0.75 * halo));
+      }`,
+    transparent: true, depthTest: false, depthWrite: false,
+  });
 }
 
 /** Mean |activation| of a layer = mean of unit_act (per-unit mean |act|). null if unknown. */
@@ -95,6 +113,7 @@ export class SignalFlow {
     // particle pool -----------------------------------------------------------------------------------
     this.pos = new Float32Array(POOL * 3);
     this.col = new Float32Array(POOL * 3);
+    this.alpha = new Float32Array(POOL);
     this.pEdge = new Int32Array(POOL).fill(-1);    // -1 = free
     this.pT = new Float32Array(POOL);              // progress along the edge (may start < 0 = delayed)
     this.pDir = new Int8Array(POOL);               // +1 forward, -1 backward
@@ -105,13 +124,11 @@ export class SignalFlow {
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute('color', new THREE.BufferAttribute(this.col, 3).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('alpha', new THREE.BufferAttribute(this.alpha, 1).setUsage(THREE.DynamicDrawUsage));
     g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e5);
-    this.dotTex = dotTexture();
-    this.points = new THREE.Points(g, new THREE.PointsMaterial({
-      size: PX, sizeAttenuation: false, vertexColors: true, map: this.dotTex, transparent: true,
-      blending: THREE.AdditiveBlending, depthWrite: false,
-    }));
+    this.points = new THREE.Points(g, particleMaterial(scene3d.renderer?.getPixelRatio?.() ?? 1));
     this.points.frustumCulled = false;
+    this.points.renderOrder = 30;                  // after the glyphs (not depth-tested)
     this.root.add(this.points);
   }
 
@@ -179,7 +196,7 @@ export class SignalFlow {
 
   tick(dt) {
     if (!this.alive) return;
-    const pos = this.pos, col = this.col;
+    const pos = this.pos, col = this.col, alpha = this.alpha;
     for (let i = 0; i < POOL; i++) {
       const e = this.pEdge[i];
       if (e === -1) continue;
@@ -189,23 +206,26 @@ export class SignalFlow {
       const o = i * 3;
       if (t >= 1) {                                   // arrived: free the slot, hide the dot
         this.pEdge[i] = -1; this.alive--;
-        col[o] = col[o + 1] = col[o + 2] = 0;
+        alpha[i] = 0;
         continue;
       }
-      if (t < 0) { col[o] = col[o + 1] = col[o + 2] = 0; continue; }   // still waiting (wave delay)
+      if (t < 0) { alpha[i] = 0; continue; }       // still waiting (wave delay)
       const u = (this.pDir[i] > 0 ? t : 1 - t) * (LUT - 1);
       const k = Math.min(LUT - 2, Math.floor(u)), f = u - k;
       const l = E.lut, a = k * 3, b = a + 3;
       pos[o] = l[a] + (l[b] - l[a]) * f;
       pos[o + 1] = l[a + 1] + (l[b + 1] - l[a + 1]) * f;
       pos[o + 2] = l[a + 2] + (l[b + 2] - l[a + 2]) * f;
-      const fade = Math.min(1, t * 6, (1 - t) * 6) * this.pBright[i];   // ease in/out at the ends
+      const fade = Math.min(1, t * 6, (1 - t) * 6);  // ease in/out at the ends
+      const br = this.pBright[i];                      // data: brightness of the core
       const c = this.pKind[i] ? red : yellow;
-      col[o] = c.r * fade; col[o + 1] = c.g * fade; col[o + 2] = c.b * fade;
+      col[o] = c.r * br; col[o + 1] = c.g * br; col[o + 2] = c.b * br;
+      alpha[i] = fade * (0.45 + 0.55 * br);
     }
     const g = this.points.geometry;
     g.attributes.position.needsUpdate = true;
     g.attributes.color.needsUpdate = true;
+    g.attributes.alpha.needsUpdate = true;
   }
 
   dispose() {
@@ -214,6 +234,5 @@ export class SignalFlow {
       o.geometry?.dispose?.();
       if (o.material) { o.material.map?.dispose?.(); o.material.dispose?.(); }
     });
-    this.dotTex.dispose();
   }
 }
