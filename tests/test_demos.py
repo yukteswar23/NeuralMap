@@ -129,7 +129,7 @@ def test_runs_error_paths_and_cheap_count(tmp_path, capsys):
     capsys.readouterr()
     assert main(["runs", "--root", str(root)]) == 0
     cap = capsys.readouterr()
-    assert "good  5 steps" in cap.out and "junk" not in cap.out
+    assert "good  5 frames" in cap.out and "junk" not in cap.out
     assert "junk" in cap.err
 
 

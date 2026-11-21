@@ -118,7 +118,7 @@ def _cmd_runs(a) -> int:
     if not runs:
         print(f"no runs found under {root}")
     for p in runs:
-        print(f"{p.name}  {_count_frames(p)} steps")
+        print(f"{p.name}  {_count_frames(p)} frames")
     return 0
 
 

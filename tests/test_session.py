@@ -325,3 +325,16 @@ def test_cuda_cnn_sampled_steps(tmp_path):
     last = frames[-1]["layers"]
     assert last["fc"]["grad_norm"] > 0 and last["c"]["update_ratio"] > 0 and len(last["c"]["feature_maps"]) == 8
     assert rd.get_topk()["fc"] and rd.get_roles()["fc"]["role"]
+
+def test_failed_sampling_step_keeps_update_ratio(tmp_path):
+    m = Net(); s = neuralmap.watch(m, every=1, run_dir=tmp_path / "fs", serve=False)
+    opt = torch.optim.SGD(m.parameters(), lr=0.1)
+    for i in range(4):
+        x = torch.randn(8, 1, 8, 8); y = torch.randint(0, 3, (8,))
+        opt.zero_grad(); loss = nn.functional.cross_entropy(m(x), y); loss.backward(); opt.step()
+        s.step(loss=torch.ones(2) if i == 1 else loss, inputs=x)  # (2,) loss makes step 1 fail
+    s.close()
+    frames = {f["step"]: f for f in RunReader(tmp_path / "fs").get_frames()}
+    assert 1 not in frames
+    assert frames[2]["layers"]["fc"]["update_ratio"] is not None
+    assert frames[3]["layers"]["fc"]["update_ratio"] is not None

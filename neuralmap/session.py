@@ -165,6 +165,18 @@ class Session:
     def _sample(self, loss, inputs) -> None:
         stats, per_sample = self.adapter.collect(step=self.step_count, defer_updates=True)
         job = self.adapter.take_update_job()
+        try:
+            frame = self._build_frame(loss, inputs, stats, per_sample)
+        except BaseException:
+            if job is not None:
+                job()  # never strand the job: it re-arms the weight snapshots for later steps
+            raise
+        self._put(("frame", (frame, job)))  # worker: update ratios -> alerts -> write
+        self._emitted += 1
+        if self._emitted % _SNAPSHOT_EVERY == 0:
+            self._queue_snapshot()
+
+    def _build_frame(self, loss, inputs, stats, per_sample) -> Frame:
         g = self.adapter.graph
         if g is not None and self.analyzer is None:
             self.analyzer = Analyzer(g)
@@ -178,10 +190,7 @@ class Session:
             self._offer_topk(per_sample, inputs)
         except Exception:
             self._warn_once("top-k failed")
-        self._put(("frame", (frame, job)))  # worker: update ratios -> alerts -> write
-        self._emitted += 1
-        if self._emitted % _SNAPSHOT_EVERY == 0:
-            self._queue_snapshot()
+        return frame
 
     def _offer_topk(self, per_sample, inputs) -> None:
         g = self.adapter.graph

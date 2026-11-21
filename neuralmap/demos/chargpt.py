@@ -93,8 +93,8 @@ def run(steps=1500, every=10, device=None, serve=True, port=7070, open_browser=F
 
     def step_fn(step):
         ix = torch.randint(len(data) - block - 1, (batch,), device=device)
-        idx = torch.stack([data[i:i + block] for i in ix])
-        target = torch.stack([data[i + 1:i + block + 1] for i in ix])
+        offs = ix[:, None] + torch.arange(block, device=device)  # gather, no per-sample host sync
+        idx, target = data[offs], data[offs + 1]
         loss = F.cross_entropy(model(idx).reshape(-1, len(chars)), target.reshape(-1))
         opt.zero_grad(set_to_none=True)
         loss.backward()
