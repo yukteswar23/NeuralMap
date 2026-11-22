@@ -197,7 +197,7 @@ node --test tests/web/*.test.mjs    # POSIX shell glob; in PowerShell list the f
 
 ## Roadmap
 
-- Keras and JAX adapters; zero-code `neuralmap run train.py`; a VS Code panel.
+- Keras and JAX adapters; zero-code `neuralmap run train.py`; a one-command `/neuralmap` Claude Code agent; a VS Code panel. Details and the list of missing pieces: [docs/FUTURE.md](docs/FUTURE.md).
 
 ## Acknowledgements
 
