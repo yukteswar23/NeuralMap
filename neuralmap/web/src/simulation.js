@@ -9,6 +9,36 @@ export function probeTileRect(sheet, index) {
     width: sheet.tile_w, height: sheet.tile_h };
 }
 
+export const SCENARIOS = Object.freeze({
+  measured: 'Measured frame',
+  surge: 'Activation surge',
+  vanishing: 'Vanishing gradient',
+  exploding: 'Exploding gradient',
+  dead_path: 'Dead mid-path',
+});
+
+/** Return a shallow, non-mutating frame view for a clearly labelled what-if carrier simulation. */
+export function scenarioFrame(frame, graph, scenario = 'measured') {
+  if (!frame || scenario === 'measured' || !SCENARIOS[scenario]) return frame;
+  const nodes = graph?.nodes ?? [];
+  const layers = { ...(frame.layers ?? {}) };
+  const mid = Math.floor((nodes.length - 1) / 2);
+  nodes.forEach((node, index) => {
+    const source = frame.layers?.[node.id]; if (!source) return;
+    const t = nodes.length > 1 ? index / (nodes.length - 1) : 0;
+    const next = { ...source };
+    if (scenario === 'surge' && source.unit_act) next.unit_act = source.unit_act.map((v) => Number.isFinite(v) ? v * (2 + 8 * t) : v);
+    if (scenario === 'vanishing' && Number.isFinite(source.grad_norm)) next.grad_norm = source.grad_norm * 10 ** (-7 * (1 - t));
+    if (scenario === 'exploding' && Number.isFinite(source.grad_norm)) next.grad_norm = source.grad_norm * 10 ** (7 * t);
+    if (scenario === 'dead_path' && index === mid) {
+      if (source.unit_act) next.unit_act = source.unit_act.map(() => 0);
+      next.grad_norm = 0;
+    }
+    layers[node.id] = next;
+  });
+  return { ...frame, layers, simulation: { scenario, hypothetical: true } };
+}
+
 function layerMean(st) {
   const values = st?.unit_act;
   if (!values?.length) return null;
@@ -58,6 +88,7 @@ export class SignalSimulator {
     this.running = false;
     this.visible = true;
     this.mode = 'both';
+    this.scenario = 'measured';
     this.rate = 1.5;
     this.clock = 0;
     this.emissions = 0;
@@ -71,6 +102,7 @@ export class SignalSimulator {
         <button class="sl-run" type="button" title="Run or pause the signal simulation (S)">Run simulation</button>
         <select class="sl-mode" aria-label="signal direction"><option value="both">Forward + backward</option><option value="forward">Forward activity</option><option value="backward">Backward gradient</option></select>
       </div>
+      <label class="sl-scenario-row"><span>What-if scenario</span><select class="sl-scenario" aria-label="what-if scenario">${Object.entries(SCENARIOS).map(([value,label]) => `<option value="${value}">${label}</option>`).join('')}</select></label>
       <label class="sl-rate">Carrier rate <input type="range" min="0.5" max="4" step="0.5" value="1.5"><output>1.5 Hz</output></label>
       <canvas class="sl-trace" width="480" height="112" aria-label="recent measured signal trace"></canvas>
       <dl class="sl-read">
@@ -80,11 +112,12 @@ export class SignalSimulator {
       </dl>
       <p class="sl-note">Measured-frame replay · no model mutation · click any layer for a magnified focus view</p>`;
     const q = (s) => el.querySelector(s);
-    this.$ = { run: q('.sl-run'), mode: q('.sl-mode'), rate: q('.sl-rate input'), out: q('.sl-rate output'),
+    this.$ = { run: q('.sl-run'), mode: q('.sl-mode'), scenario: q('.sl-scenario'), note: q('.sl-note'), rate: q('.sl-rate input'), out: q('.sl-rate output'),
       state: q('.sl-state'), trace: q('.sl-trace'), carriers: q('.sl-carriers'), emissions: q('.sl-emissions'),
       layers: q('.sl-layers'), act: q('.sl-act'), grad: q('.sl-grad'), route: q('.sl-route') };
     this.$.run.addEventListener('click', () => this.toggle());
     this.$.mode.addEventListener('change', () => { this.mode = this.$.mode.value; this.refresh(); });
+    this.$.scenario.addEventListener('change', () => { this.scenario = this.$.scenario.value; this.refresh(); });
     this.$.rate.addEventListener('input', () => { this.rate = Number(this.$.rate.value); this.$.out.textContent = `${this.rate.toFixed(1)} Hz`; });
     for (const event of ['cursor', 'frames', 'graph']) store.addEventListener(event, () => this.refresh());
     this.refresh();
@@ -97,7 +130,7 @@ export class SignalSimulator {
     this.clock = 0;
     this.el.classList.toggle('running', this.running);
     this.$.run.textContent = this.running ? 'Pause simulation' : 'Run simulation';
-    this.$.state.textContent = this.running ? 'RUN' : 'READY';
+    this.$.state.textContent = this.running ? (this.scenario === 'measured' ? 'RUN' : 'WHAT-IF') : 'READY';
     this.$.state.classList.toggle('on', this.running);
   }
 
@@ -105,7 +138,7 @@ export class SignalSimulator {
 
   _emit() {
     const flow = this.getFlow();
-    const frame = this.store.current();
+    const frame = scenarioFrame(this.store.current(), this.store.graph, this.scenario);
     if (!flow || !frame) return;
     if (this.mode !== 'backward') flow.pulseForward(frame);
     if (this.mode !== 'forward') flow.pulseBackward(frame, this.store.runStats);
@@ -125,7 +158,8 @@ export class SignalSimulator {
   }
 
   refresh() {
-    const summary = summarizeSignalFrame(this.store.current(), this.store.graph);
+    const hypothetical = this.scenario !== 'measured';
+    const summary = summarizeSignalFrame(scenarioFrame(this.store.current(), this.store.graph, this.scenario), this.store.graph);
     const flow = this.getFlow();
     this.$.carriers.textContent = String(flow?.alive ?? 0);
     this.$.emissions.textContent = String(this.emissions);
@@ -133,6 +167,11 @@ export class SignalSimulator {
     this.$.act.textContent = fmt(summary.meanActivation);
     this.$.grad.textContent = fmt(summary.medianGradient);
     this.$.route.textContent = summary.strongestLayer ?? '—';
+    this.$.state.textContent = this.running ? (hypothetical ? 'WHAT-IF' : 'RUN') : 'READY';
+    this.$.state.classList.toggle('hyp', hypothetical);
+    this.$.note.textContent = hypothetical
+      ? `${SCENARIOS[this.scenario]} · transformed in browser · hypothetical, not recorded evidence`
+      : 'Measured-frame replay · no model mutation · click any layer for a magnified focus view';
     this.history.push(summary.meanActivation ?? 0);
     if (this.history.length > 96) this.history.shift();
     this._drawTrace(summary);
@@ -161,7 +200,7 @@ export class SignalSimulator {
       ctx.fillRect(i * barW + 2, canvas.height - h - 12, Math.max(1, barW - 4), h);
     });
     ctx.globalAlpha = 1; ctx.fillStyle = ink; ctx.font = '20px "Instrument Sans", sans-serif';
-    ctx.fillText(this.mode.toUpperCase(), 10, 22);
+    ctx.fillText(`${this.mode.toUpperCase()}${this.scenario === 'measured' ? '' : ' / SIM'}`, 10, 22);
     ctx.textAlign = 'right'; ctx.fillText(`${summary.activeLayers} ACTIVE`, canvas.width - 10, 22); ctx.textAlign = 'left';
   }
 }

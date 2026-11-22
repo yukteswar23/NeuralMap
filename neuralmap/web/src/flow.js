@@ -156,7 +156,7 @@ export class SignalFlow {
     for (let e = 0; e < this.edges.length; e++) {
       const E = this.edges[e];
       const m = meanAbsAct(L[E.src]);
-      if (m === null) continue;
+      if (m === null || m <= 1e-12) continue;
       const n = Math.max(1, Math.min(5, Math.round(2.5 * Math.log1p(m * 4))));   // ∝ log(1 + mean|act|)
       const bright = E.kind === 'skip' ? 0.4 : 0.85;
       for (let j = 0; j < n; j++) this._spawn(e, 1, 0, bright, E.depth * WAVE + j * 0.03);

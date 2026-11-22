@@ -21,6 +21,7 @@
 .sl-head h2 { margin: 1px 0 0; font-size: 16px; font-weight: 600; }
 .sl-state { margin-top: 3px; padding: 2px 6px; color: var(--ink-2); border: 1px solid var(--grid); font: 600 9px/1.4 var(--font); letter-spacing: .12em; }
 .sl-state.on { color: var(--alert); border-color: var(--alert); animation: blink 1.2s steps(1) infinite; }
+.sl-state.hyp { color: #111; background: #fbca1f; border-color: #111; animation: none; }
 .sl-controls { display: grid; grid-template-columns: 1fr 1.25fr; gap: 5px; margin-top: 15px; }
 .sl-controls button, .sl-controls select { min-width: 0; padding: 6px 7px; color: var(--ink); background: var(--bg); border: 1px solid var(--grid); font-size: 10px; }
 .sl-mode:hover { border-color: var(--ink-2); }
@@ -30,6 +31,9 @@
 .sl-controls .sl-run:hover { border-color: #111; transform: translate(-.05em,-.05em); box-shadow: .15em .15em #111; }
 .sl-controls .sl-run:active { transform: translate(.05em,.05em); box-shadow: .05em .05em #111; }
 .signal-lab.running .sl-run { color: #111; background: #ffdf63; border-color: #111; }
+.sl-scenario-row { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 8px; margin-top: 8px; color: var(--ink-2); font-size: 10px; }
+.sl-scenario { min-width: 0; padding: 5px 6px; color: var(--ink); background: var(--bg); border: 1px solid var(--grid); font-size: 10px; }
+.sl-scenario:focus { border-color: var(--accent); }
 .sl-rate { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 7px; margin: 10px 0; color: var(--ink-2); font-size: 10px; }
 .sl-rate input { min-width: 0; width: 100%; accent-color: var(--accent); }
 .sl-rate output { min-width: 38px; color: var(--ink); font-variant-numeric: tabular-nums; text-align: right; }
