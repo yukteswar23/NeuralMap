@@ -9,6 +9,9 @@
               border: 1px solid var(--grid); background: color-mix(in srgb,var(--bg) 92%,transparent); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
 #sim-status.ready { color: var(--accent); }
 #sim-status.error { color: var(--alert); border-color: var(--alert); }
+.sl-credit { position: fixed; z-index: 3; left: 20px; bottom: calc(var(--tl-h) + 9px); color: var(--ink-2); font-size: 9px; letter-spacing: .025em; }
+.sl-credit a { color: var(--ink); text-decoration: none; border-bottom: 1px solid var(--grid); }
+.sl-credit a:hover { color: var(--accent); border-color: var(--accent); }
 #signal-lab { position: fixed; z-index: 3; right: 18px; top: 18px; bottom: calc(var(--tl-h) + 18px); width: 279px; padding: 16px;
               background: color-mix(in srgb, var(--bg) 96%, transparent); border: 1px solid var(--grid); box-shadow: 0 0 0 1px #000; }
 .signal-lab .sl-corner { position: absolute; width: 14px; height: 14px; border: 0 solid var(--accent); pointer-events: none; }

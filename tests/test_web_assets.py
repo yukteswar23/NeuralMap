@@ -23,6 +23,7 @@ def test_index_and_importmap():
         assert (WEB / "src" / mod).is_file(), mod
     sim = (WEB / "simulation.html").read_text(encoding="utf-8")
     assert 'src="./src/simulation-main.js"' in sim and 'href="./src/simulation.css"' in sim
+    assert "@poetengineer__" in sim and "Uiverse.io / adamgiebl" in sim
     assert 'id="open-simulation"' in html
 
 def test_all_relative_imports_resolve():

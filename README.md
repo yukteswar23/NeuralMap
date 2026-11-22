@@ -201,7 +201,7 @@ node --test tests/web/*.test.mjs    # POSIX shell glob; in PowerShell list the f
 
 ## Acknowledgements
 
-The visual direction was inspired by @poetengineer__'s "growing a mind" piece. The chargpt demo trains on the introduction to Charles Darwin's *On the Origin of Species* (1859, public domain). three.js is vendored under its MIT licence.
+The original atlas direction and Signal Laboratory motion study were inspired by [@poetengineer__](https://x.com/poetengineer__/status/2123499831901745503). The neo-brutalist primary-button treatment is adapted from a Uiverse.io snippet by adamgiebl. No reference-media assets are bundled. The chargpt demo trains on the introduction to Charles Darwin's *On the Origin of Species* (1859, public domain). three.js is vendored under its MIT licence.
 
 ## License
 
