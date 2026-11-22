@@ -73,6 +73,8 @@ export class SignalFlow {
     this.fwd = new THREE.Color(T.pulseFwd);
     this.bwd = new THREE.Color(T.pulseBwd);
     this.bg = new THREE.Color(T.bg);
+    this.pixelRatio = scene3d.renderer?.getPixelRatio?.() ?? 1;
+    this.profile = { name: 'measured', density: 1, speed: 1, size: PX };
 
     // spine ----------------------------------------------------------------------------------------
     const ys = layout.order.map((id) => layout.get(id).y);
@@ -128,10 +130,31 @@ export class SignalFlow {
     g.setAttribute('color', new THREE.BufferAttribute(this.col, 3).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute('alpha', new THREE.BufferAttribute(this.alpha, 1).setUsage(THREE.DynamicDrawUsage));
     g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e5);
-    this.points = new THREE.Points(g, particleMaterial(scene3d.renderer?.getPixelRatio?.() ?? 1, T.bg));
+    this.points = new THREE.Points(g, particleMaterial(this.pixelRatio, T.bg));
     this.points.frustumCulled = false;
     this.points.renderOrder = 30;                  // after the glyphs (not depth-tested)
     this.root.add(this.points);
+  }
+
+  /** Scenario styling changes only this renderer, never the recorded frame. */
+  setScenario(name = 'measured') {
+    const T = tokens();
+    const profiles = {
+      measured: { density: 1, speed: 1, size: PX, fwd: T.pulseFwd, bwd: T.pulseBwd },
+      surge: { density: 3.4, speed: 1.45, size: 11, fwd: '#FF5C7A', bwd: T.pulseBwd },
+      vanishing: { density: 0.7, speed: 0.55, size: 6, fwd: T.pulseFwd, bwd: '#4A6A78' },
+      exploding: { density: 4.2, speed: 1.8, size: 12, fwd: T.pulseFwd, bwd: '#FF355E' },
+      dead_path: { density: 1.25, speed: 0.75, size: 8, fwd: '#B4B4B4', bwd: '#B4B4B4' },
+    };
+    const p = profiles[name] ?? profiles.measured;
+    const nextName = profiles[name] ? name : 'measured';
+    if (this.profile.name !== nextName) {
+      this.pEdge.fill(-1); this.alpha.fill(0); this.alive = 0;
+      this.points.geometry.attributes.alpha.needsUpdate = true;
+    }
+    this.profile = { name: nextName, ...p };
+    this.fwd.set(p.fwd); this.bwd.set(p.bwd);
+    this.points.material.uniforms.uSize.value = p.size * this.pixelRatio;
   }
 
   _spawn(edgeIndex, dir, kind, bright, delay) {
@@ -157,8 +180,9 @@ export class SignalFlow {
       const E = this.edges[e];
       const m = meanAbsAct(L[E.src]);
       if (m === null || m <= 1e-12) continue;
-      const n = Math.max(1, Math.min(5, Math.round(2.5 * Math.log1p(m * 4))));   // ∝ log(1 + mean|act|)
-      const bright = E.kind === 'skip' ? 0.4 : 0.85;
+      const base = Math.max(1, Math.min(5, Math.round(2.5 * Math.log1p(m * 4))));
+      const n = Math.min(20, Math.max(1, Math.round(base * this.profile.density)));
+      const bright = Math.min(1, (E.kind === 'skip' ? 0.4 : 0.85) * (this.profile.name === 'surge' ? 1.18 : 1));
       for (let j = 0; j < n; j++) this._spawn(e, 1, 0, bright, E.depth * WAVE + j * 0.03);
     }
   }
@@ -188,9 +212,9 @@ export class SignalFlow {
       if (!(g > 0)) g = L[E.dst]?.grad_norm;
       if (!(g > 0 && Number.isFinite(g))) continue;
       const a = Math.min(1, Math.max(0, (Math.log10(g) - lo) / span));
-      const n = Math.round(3 * a);                   // 0 particles for the weakest gradients
+      const n = Math.round(3 * a * this.profile.density);
       const bright = (0.12 + 0.88 * a) * (E.kind === 'skip' ? 0.5 : 1);
-      for (let j = 0; j < Math.max(n, a > 0.05 ? 1 : 0); j++) {
+      for (let j = 0; j < Math.min(20, Math.max(n, a > 0.05 ? 1 : 0)); j++) {
         this._spawn(e, -1, 1, bright, (maxDepth - E.depth) * WAVE + 0.25 + j * 0.03);
       }
     }
@@ -203,7 +227,7 @@ export class SignalFlow {
       const e = this.pEdge[i];
       if (e === -1) continue;
       const E = this.edges[e];
-      this.pT[i] += (dt * SPEED) / Math.max(E.len, 1e-3);
+      this.pT[i] += (dt * SPEED * this.profile.speed) / Math.max(E.len, 1e-3);
       const t = this.pT[i];
       const o = i * 3;
       if (t >= 1) {                                   // arrived: free the slot, hide the dot

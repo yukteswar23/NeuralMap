@@ -80,11 +80,12 @@ export function advanceSimulationClock(clock, dt, rate, cap = 3) {
 const fmt = (v, digits = 3) => v === null || !finite(v) ? '—' : Number(v).toExponential(digits - 1);
 
 export class SignalSimulator {
-  constructor(el, store, getFlow, onEmission = () => {}) {
+  constructor(el, store, getFlow, onEmission = () => {}, onScenarioChange = () => {}) {
     this.el = el;
     this.store = store;
     this.getFlow = getFlow;
     this.onEmission = onEmission;
+    this.onScenarioChange = onScenarioChange;
     this.running = false;
     this.visible = true;
     this.mode = 'both';
@@ -117,7 +118,15 @@ export class SignalSimulator {
       layers: q('.sl-layers'), act: q('.sl-act'), grad: q('.sl-grad'), route: q('.sl-route') };
     this.$.run.addEventListener('click', () => this.toggle());
     this.$.mode.addEventListener('change', () => { this.mode = this.$.mode.value; this.refresh(); });
-    this.$.scenario.addEventListener('change', () => { this.scenario = this.$.scenario.value; this.refresh(); });
+    this.$.scenario.addEventListener('change', () => {
+      this.scenario = this.$.scenario.value;
+      const preferred = { surge: 'forward', vanishing: 'backward', exploding: 'backward', dead_path: 'both' }[this.scenario];
+      if (preferred) { this.mode = preferred; this.$.mode.value = preferred; }
+      const frame = scenarioFrame(this.store.current(), this.store.graph, this.scenario);
+      this.getFlow()?.setScenario?.(this.scenario);
+      this.onScenarioChange({ scenario: this.scenario, frame });
+      this.refresh();
+    });
     this.$.rate.addEventListener('input', () => { this.rate = Number(this.$.rate.value); this.$.out.textContent = `${this.rate.toFixed(1)} Hz`; });
     for (const event of ['cursor', 'frames', 'graph']) store.addEventListener(event, () => this.refresh());
     this.refresh();
@@ -140,6 +149,7 @@ export class SignalSimulator {
     const flow = this.getFlow();
     const frame = scenarioFrame(this.store.current(), this.store.graph, this.scenario);
     if (!flow || !frame) return;
+    flow.setScenario?.(this.scenario);
     if (this.mode !== 'backward') flow.pulseForward(frame);
     if (this.mode !== 'forward') flow.pulseBackward(frame, this.store.runStats);
     this.emissions++;
@@ -190,17 +200,22 @@ export class SignalSimulator {
     ctx.strokeStyle = grid; ctx.lineWidth = 1;
     for (let x = 0; x <= canvas.width; x += 48) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, canvas.height); ctx.stroke(); }
     for (let y = 0; y <= canvas.height; y += 28) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke(); }
-    const rows = summary.rows.filter((r) => r.activation !== null);
-    const max = Math.max(...rows.map((r) => r.activation), 1e-12);
+    const gradientView = this.mode === 'backward' || this.scenario === 'vanishing' || this.scenario === 'exploding';
+    const rows = summary.rows.filter((r) => gradientView ? r.gradient !== null : r.activation !== null);
+    const max = Math.max(...rows.map((r) => r.activation ?? 0), 1e-12);
     const barW = rows.length ? canvas.width / rows.length : canvas.width;
     rows.forEach((r, i) => {
-      const h = (r.activation / max) * (canvas.height - 24);
-      ctx.fillStyle = i === rows.length - 1 ? accent : fwd;
-      ctx.globalAlpha = 0.35 + 0.55 * r.activation / max;
+      const level = gradientView
+        ? Math.max(0.025, Math.min(1, (Math.log10(Math.max(r.gradient, 1e-16)) + 12) / 16))
+        : r.activation / max;
+      const h = level * (canvas.height - 24);
+      const scenarioColor = { surge: '#FF5C7A', vanishing: '#4A91AD', exploding: '#FF355E', dead_path: '#B4B4B4' }[this.scenario];
+      ctx.fillStyle = scenarioColor ?? (i === rows.length - 1 ? accent : fwd);
+      ctx.globalAlpha = 0.35 + 0.6 * level;
       ctx.fillRect(i * barW + 2, canvas.height - h - 12, Math.max(1, barW - 4), h);
     });
     ctx.globalAlpha = 1; ctx.fillStyle = ink; ctx.font = '20px "Instrument Sans", sans-serif';
-    ctx.fillText(`${this.mode.toUpperCase()}${this.scenario === 'measured' ? '' : ' / SIM'}`, 10, 22);
+    ctx.fillText(`${gradientView ? 'GRADIENT' : this.mode.toUpperCase()}${this.scenario === 'measured' ? '' : ' / SIM'}`, 10, 22);
     ctx.textAlign = 'right'; ctx.fillText(`${summary.activeLayers} ACTIVE`, canvas.width - 10, 22); ctx.textAlign = 'left';
   }
 }

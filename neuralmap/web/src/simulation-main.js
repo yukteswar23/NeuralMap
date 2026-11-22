@@ -7,7 +7,7 @@ import { computeLayout } from './layout.js';
 import { AtlasScene } from './scene.js';
 import { createGlyph } from './glyphs.js';
 import { SignalFlow } from './flow.js';
-import { SignalSimulator, summarizeSignalFrame } from './simulation.js';
+import { SignalSimulator, scenarioFrame, summarizeSignalFrame } from './simulation.js';
 import { InputDeck } from './inputdeck.js';
 import { Timeline, keyAction } from './timeline.js';
 import { applyTheme, initialTheme, nextTheme, themeEvents } from './theme.js';
@@ -22,7 +22,8 @@ const status = document.getElementById('sim-status');
 const glyphs = new Map();
 let layout = null, flow = null, inputDeck = null;
 
-const simulator = new SignalSimulator(document.getElementById('signal-lab'), store, () => flow, () => inputDeck?.pulse());
+const simulator = new SignalSimulator(document.getElementById('signal-lab'), store, () => flow,
+  () => inputDeck?.pulse(), ({ frame }) => applyFrame(frame, 1));
 window.neuralmap = { store, scene, client, timeline, simulator, glyphs, get flow() { return flow; }, get inputDeck() { return inputDeck; } };
 
 const applyFrame = (frame, delta = 0) => {
@@ -44,13 +45,14 @@ const build = (graph) => {
     scene.addLayerObject(node.id, glyph.group, glyph.pickables, (hit) => glyph.unitAt(hit), () => glyph.dispose());
   }
   flow = new SignalFlow(scene, graph, layout);
+  flow.setScenario(simulator.scenario);
   inputDeck = new InputDeck(scene, layout, client);
-  applyFrame(store.current());
+  applyFrame(scenarioFrame(store.current(), store.graph, simulator.scenario));
 };
 
 store.addEventListener('graph', (e) => build(e.detail));
-store.addEventListener('cursor', (e) => applyFrame(e.detail.frame, 1));
-store.addEventListener('frames', () => applyFrame(store.current()));
+store.addEventListener('cursor', (e) => applyFrame(scenarioFrame(e.detail.frame, store.graph, simulator.scenario), 1));
+store.addEventListener('frames', () => applyFrame(scenarioFrame(store.current(), store.graph, simulator.scenario)));
 scene.onTick((dt, t) => {
   for (const glyph of glyphs.values()) glyph.tick(dt, t);
   flow?.tick(dt);
