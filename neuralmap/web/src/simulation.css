@@ -23,8 +23,13 @@
 .sl-state.on { color: var(--alert); border-color: var(--alert); animation: blink 1.2s steps(1) infinite; }
 .sl-controls { display: grid; grid-template-columns: 1fr 1.25fr; gap: 5px; margin-top: 15px; }
 .sl-controls button, .sl-controls select { min-width: 0; padding: 6px 7px; color: var(--ink); background: var(--bg); border: 1px solid var(--grid); font-size: 10px; }
-.sl-run:hover, .sl-mode:hover { border-color: var(--ink-2); }
-.signal-lab.running .sl-run { color: var(--alert); border-color: var(--alert); }
+.sl-mode:hover { border-color: var(--ink-2); }
+/* Compact telemetry-panel variant of the Uiverse.io adamgiebl button. */
+.sl-controls .sl-run { padding: .52em .72em; color: #111; background: #fbca1f; border: 2px solid #111; border-radius: .4em;
+                       box-shadow: .1em .1em #111; font-weight: 900; transition: transform 80ms ease, box-shadow 80ms ease; }
+.sl-controls .sl-run:hover { border-color: #111; transform: translate(-.05em,-.05em); box-shadow: .15em .15em #111; }
+.sl-controls .sl-run:active { transform: translate(.05em,.05em); box-shadow: .05em .05em #111; }
+.signal-lab.running .sl-run { color: #111; background: #ffdf63; border-color: #111; }
 .sl-rate { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 7px; margin: 10px 0; color: var(--ink-2); font-size: 10px; }
 .sl-rate input { min-width: 0; width: 100%; accent-color: var(--accent); }
 .sl-rate output { min-width: 38px; color: var(--ink); font-variant-numeric: tabular-nums; text-align: right; }

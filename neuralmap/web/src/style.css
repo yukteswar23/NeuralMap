@@ -289,9 +289,13 @@ body.view-atlas #atlas, body.view-atlas #inspector, body.view-atlas #pip, body.v
 body.view-atlas.inspecting { --canvas-r: 0px; }
 body.view-atlas #hud .enc, body.view-atlas #hud .legend { display: none; }
 
-#open-simulation { position: fixed; z-index: 4; top: 14px; right: 18px; padding: 5px 10px; color: var(--ink-2); background: var(--bg);
-                   border: 1px solid var(--grid); border-radius: 3px; font-size: 11px; font-weight: 600; letter-spacing: .04em; }
-#open-simulation:hover { color: var(--ink); border-color: var(--accent); }
+/* Neo-brutalist primary action adapted from Uiverse.io by adamgiebl. Kept off compact instrument
+   controls: their dense timeline/inspector layout needs the existing hairline treatment. */
+#open-simulation { position: fixed; z-index: 4; top: 14px; right: 18px; padding: .55em 1.05em; color: #111; background: #fbca1f;
+                   border: 3px solid #111; border-radius: .4em; box-shadow: .1em .1em #111; font-size: 12px; font-weight: 900;
+                   letter-spacing: .035em; transition: transform 80ms ease, box-shadow 80ms ease; }
+#open-simulation:hover { color: #111; border-color: #111; transform: translate(-.05em,-.05em); box-shadow: .15em .15em #111; }
+#open-simulation:active { transform: translate(.05em,.05em); box-shadow: .05em .05em #111; }
 
 #atlas-panel, #atlas-info { position: fixed; z-index: 2; display: none; }
 body.view-atlas #atlas-panel, body.view-atlas #atlas-info { display: block; }
