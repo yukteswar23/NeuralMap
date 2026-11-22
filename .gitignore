@@ -9,3 +9,5 @@ dist/
 *.whl
 node_modules/
 .superpowers/
+.tmp/
+/_pomoSCP2zBpKNIT.mp4
