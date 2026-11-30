@@ -1,38 +1,40 @@
-# NeuralMap — future work and missing pieces
+# NeuralMap roadmap
 
-Recorded 2026-11-22, after v2 was merged to `main` (`46324a4`). Nothing here is built yet; each item is planned for a later round.
+This roadmap describes product gaps rather than release promises. Completed work moves out of this file so the list stays useful.
 
-## 1. Zero-code launcher: `neuralmap run train.py`
+## Now
 
-Today a user must edit their script (`nm = neuralmap.watch(model)`, `nm.step(...)`). Missing:
+- Benchmark observer overhead across CNNs, transformers, CPU, and CUDA workloads.
+- Add automated visual-regression checks for desktop and compact browser layouts.
+- Introduce a public input-adapter registry for custom and ambiguous data formats.
+- Harden multi-model and distributed-training discovery.
+- Prevent accidental reuse of a non-empty explicit `run_dir`.
 
-- `neuralmap run train.py [args...]` runs an unmodified training script and records it.
-- Auto-detection: hook `torch.optim.Optimizer.step` (and `torch.nn.Module.__call__` / `loss.backward`) to find the model being optimised, its inputs and loss, then start `watch()` automatically with sensible defaults (census, probe from the first batches).
-- Attaching to an already-running job is out of reach without code changes; document the limits (multi-model setups, custom training loops, DDP, Lightning/HF Trainer adapters).
+## Next
 
-## 2. One-command Claude Code agent: `/neuralmap`
+- TensorFlow/Keras and JAX/Flax adapters using the existing framework-neutral protocol.
+- Rank selection and aggregation for DDP and other distributed training systems.
+- Level-of-detail rendering and clustering for substantially larger neuron counts.
+- Side-by-side multimodal inspection instead of selecting one primary stream.
+- Multi-run comparison for architecture, activation drift, and training health.
 
-The plugin in `claude-plugin/` (skill + `neuralmap-analyst` subagent) exists but is manual. Missing:
+## Research track
 
-- A `/neuralmap` command that, given a repository: finds the training entry point, runs it under `neuralmap run`, opens/serves the atlas (with the SSH tunnel hint for remote machines), runs `neuralmap query` tools and the report, and writes an evidence-backed diagnosis.
-- Optional follow-up experiments chosen by the agent (single-neuron ablation, effective receptive field) with results pinned as annotations in the atlas.
-- The agent works from recorded runs today; reading and reasoning about the user's source code (architecture choices, suspicious hyper-parameters) alongside the run is not implemented.
+- Activation patching and broader causal interventions with explicit provenance.
+- Stronger representation-drift measures, including CKA-style comparisons.
+- Per-position convolutional units and wider recurrent/transposed-convolution support.
+- Evidence-linked source-code analysis through the bundled agent workflow.
 
-## 3. End-to-end validation of the agent
+## Integration track
 
-- Install the plugin in a fresh Claude Code session (`/plugin marketplace add`), run it on a real external training repo, and record the transcript, run directory and diagnosis as a test fixture.
-- Exercise `neuralmap ask` / the Ask panel against a real API key on a real run (only fake-client tests exist).
+- Validate the Claude Code plugin end to end on external training repositories.
+- Add dedicated adapters for common trainers after the core interception API stabilizes.
+- Consider editor integration only after the browser and recorded-run APIs are stable.
 
-## 4. Visual fixes seen in the v2 screenshots
+## Current limitations
 
-- The pinned-neuron dock overlaps the layer legend in the right column.
-- The local wiring diagram can render as a single dot (no edges drawn for some neurons).
-- The Ask panel overlaps the pinned-neuron dock.
-- Review the Codex-added extras (standalone "retro signal laboratory", what-if signal scenarios, neo-brutalist buttons) for fit with the MATLAB/scientific style.
-
-## 5. Known gaps carried over
-
-- Firefox untested (Edge/Chromium verified).
-- SSE: a slow client's dropped frames are recovered only on reconnect.
-- Reusing an explicit `run_dir` mixes two runs.
-- Census on transposed conv, recurrent modules and per-position conv neurons (channel × y × x) is out of scope for v2.
+- PyTorch is the only runtime adapter.
+- Chromium/Edge receive the most testing; Firefox needs a dedicated compatibility pass.
+- Slow SSE clients recover missing frames on reconnect rather than continuously.
+- Fused kernels may not expose internal attention weights or intermediate operations.
+- Statistical neuron roles remain hypotheses until supported by causal experiments.

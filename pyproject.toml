@@ -1,14 +1,32 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "neuralmap"
 version = "0.1.0"
 description = "A live 3D brain atlas of neural networks while they train."
+readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "MIT"}
+license = "MIT"
+keywords = ["deep-learning", "interpretability", "pytorch", "visualization", "neural-networks"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = ["numpy>=1.24", "matplotlib>=3.7"]
+
+[project.urls]
+Homepage = "https://github.com/yukteswar23/NeuralMap"
+Documentation = "https://github.com/yukteswar23/NeuralMap#readme"
+Issues = "https://github.com/yukteswar23/NeuralMap/issues"
+Source = "https://github.com/yukteswar23/NeuralMap"
 
 [project.optional-dependencies]
 torch = ["torch>=2.0"]
