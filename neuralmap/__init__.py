@@ -8,4 +8,7 @@ def __getattr__(name):
     if name in ("watch", "Session"):
         from . import session
         return getattr(session, name)
+    if name == "auto":
+        from . import auto
+        return auto
     raise AttributeError(f"module 'neuralmap' has no attribute {name!r}")

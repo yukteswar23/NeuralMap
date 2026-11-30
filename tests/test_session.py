@@ -131,7 +131,8 @@ def test_sample_reprs():
     imgs = torch.randn(4, 3, 20, 20)
     r = sample_reprs(imgs, [0, 2])
     assert set(r) == {0, 2} and isinstance(r[0]["image"], str)
-    assert sample_reprs(torch.randn(4, 5), [1]) == {}          # 1-d float samples: no representation
+    tab = sample_reprs(torch.randn(4, 5), [1])[1]
+    assert tab["kind"] == "tabular" and len(tab["values"]) == 5 and isinstance(tab["image"], str)
     assert sample_reprs(torch.arange(200).reshape(2, 100), [1])[1] == list(range(100, 164))
     assert sample_reprs(torch.arange(6).reshape(2, 3), [0], decode=lambda x: "tok" + str(int(x[0]))) == {0: "tok0"}
 
@@ -327,7 +328,7 @@ def test_cuda_cnn_sampled_steps(tmp_path):
     assert rd.get_topk()["fc"] and rd.get_roles()["fc"]["role"]
 
 def test_failed_sampling_step_keeps_update_ratio(tmp_path):
-    m = Net(); s = neuralmap.watch(m, every=1, run_dir=tmp_path / "fs", serve=False)
+    m = Net(); s = neuralmap.watch(m, every=1, run_dir=tmp_path / "fs", serve=False, auto_step=False)
     opt = torch.optim.SGD(m.parameters(), lr=0.1)
     for i in range(4):
         x = torch.randn(8, 1, 8, 8); y = torch.randint(0, 3, (8,))

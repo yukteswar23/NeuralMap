@@ -19,11 +19,11 @@ const SPEED = 9.0;              // world units / s
 const WAVE = 0.07;              // s of delay per tower step, so a pulse travels as a wave
 const PX = 8;                   // particle sprite size in CSS px incl. its ring (core ~ 4.5 px)
 
-/** Particle material: per-particle colour and alpha; a solid disc in a background-coloured ring. Not
+/** Particle material: bio-electric synaptic pulse with glowing core and halo. Not
  *  depth-tested: pulses travel the spine through the middle of dense layers and must stay visible. */
 function particleMaterial(pixelRatio, ring) {
   return new THREE.ShaderMaterial({
-    uniforms: { uSize: { value: PX * pixelRatio }, uRing: { value: new THREE.Color(ring) } },
+    uniforms: { uSize: { value: (PX + 2) * pixelRatio }, uRing: { value: new THREE.Color(ring) } },
     vertexShader: /* glsl */`
       uniform float uSize;
       attribute vec3 color;
@@ -43,9 +43,12 @@ function particleMaterial(pixelRatio, ring) {
       void main() {
         float r = length(gl_PointCoord * 2.0 - 1.0);
         if (r > 1.0) discard;
-        float core = 1.0 - smoothstep(0.5, 0.62, r);
-        float ring = 1.0 - smoothstep(0.82, 1.0, r);
-        gl_FragColor = vec4(mix(uRing, vColor, core), vAlpha * max(core, 0.85 * ring));
+        float core = 1.0 - smoothstep(0.35, 0.58, r);
+        float halo = exp(-r * 3.0) * 0.85;
+        float ring = 1.0 - smoothstep(0.78, 0.98, r);
+        vec3 col = mix(vColor * 1.2, uRing, ring * 0.35);
+        float a = vAlpha * max(core + halo * 0.45, 0.85 * ring);
+        gl_FragColor = vec4(col, clamp(a, 0.0, 1.0));
         #include <colorspace_fragment>
       }`,
     transparent: true, depthTest: false, depthWrite: false,

@@ -127,6 +127,45 @@ def _cmd_runs(a) -> int:
     return 0
 
 
+def _cmd_run(a) -> int:
+    import runpy
+    from pathlib import Path
+
+    script_path = Path(a.script).resolve()
+    if not script_path.is_file():
+        print(f"Error: script '{a.script}' not found.", file=sys.stderr)
+        return 1
+
+    from .auto import disable_auto_tracking, enable_auto_tracking
+    enable_auto_tracking(
+        open_browser=not a.no_browser,
+        port=a.port,
+        host=a.host,
+        every=a.every,
+    )
+
+    old_argv = sys.argv
+    script_args = list(a.script_args or [])
+    if script_args[:1] == ["--"]:
+        script_args.pop(0)
+    sys.argv = [str(script_path)] + script_args
+    sys.path.insert(0, str(script_path.parent))
+    try:
+        runpy.run_path(str(script_path), run_name="__main__")
+        return 0
+    except KeyboardInterrupt:
+        print("\n[NeuralMap] Training stopped. Run recorded and preserved.", flush=True)
+        return 0
+    except Exception as exc:
+        print(f"[NeuralMap] Error executing {a.script}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        sys.argv = old_argv
+        if sys.path and sys.path[0] == str(script_path.parent):
+            sys.path.pop(0)
+        disable_auto_tracking()
+
+
 
 def _cmd_query(a) -> int:
     from .agent.tools import TOOLS
@@ -240,6 +279,15 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("runs", help="list recorded runs, newest first")
     p.add_argument("--root", default=str(DEFAULT_ROOT))
     p.set_defaults(fn=_cmd_runs)
+
+    p = sub.add_parser("run", help="zero-code launcher: run any PyTorch training script with live NeuralMap atlas")
+    p.add_argument("script", help="path to Python training script")
+    p.add_argument("--every", type=int, default=10, help="sample every N steps (default 10)")
+    p.add_argument("--port", type=int, default=7070, help="HTTP server port")
+    p.add_argument("--host", default="127.0.0.1", help="HTTP server host")
+    p.add_argument("--no-browser", action="store_true", help="do not open browser automatically")
+    p.add_argument("script_args", nargs=argparse.REMAINDER, help="arguments passed to the training script")
+    p.set_defaults(fn=_cmd_run)
 
     a = ap.parse_args(argv)
     return a.fn(a)

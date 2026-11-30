@@ -113,7 +113,9 @@ function sparkline(values, width = 250, height = 52) {
 }
 
 function wiringSvg(graph, describe, root) {
+  if (!graph?.edges?.length) return '<div class="au-empty">No measured inter-layer edges for this neuron</div>';
   const edges = graph.edges.slice(0, 24), nodes = graph.nodes.filter((x) => x !== root).slice(0, 18);
+  if (!nodes.length) return '<div class="au-empty">No connected neighbour neurons found</div>';
   const incoming = nodes.filter((n) => edges.some((e) => e.target === root && e.source === n));
   const outgoing = nodes.filter((n) => edges.some((e) => e.source === root && e.target === n));
   const other = nodes.filter((n) => !incoming.includes(n) && !outgoing.includes(n));

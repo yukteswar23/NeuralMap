@@ -445,7 +445,7 @@ def test_frames_carry_live_image_for_image_inputs(tmp_path):
     m = TinyMLP()
     s = neuralmap.watch(m, every=1, run_dir=tmp_path / "vec", serve=False, census_every=0)
     train(s, m, steps=2, shape=(2,))
-    assert all(f["live_image"] is None for f in RunReader(tmp_path / "vec").get_frames())
+    assert all(f["live_image"]["modality"] == "tabular" for f in RunReader(tmp_path / "vec").get_frames())
 
 
 def test_png_encoder_roundtrip():

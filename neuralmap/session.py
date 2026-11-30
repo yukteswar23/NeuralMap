@@ -19,6 +19,7 @@ import base64
 import copy
 import functools
 import logging
+import math
 import queue
 import secrets
 import socket
@@ -46,12 +47,205 @@ _MAX_TOKENS = 64
 _QUEUE_MAX = 1000
 _JOIN_TIMEOUT = 10.0
 
+_ACTIVE_AUTO_SESSIONS: list[weakref.ref[Session]] = []
+_AUTO_PATCH_LOCK = threading.Lock()
+_PATCHED_TORCH = False
+_OPTIMIZER_HOOK = None
+
+
+def _register_auto_session(session: Session) -> None:
+    global _PATCHED_TORCH
+    with _AUTO_PATCH_LOCK:
+        _ACTIVE_AUTO_SESSIONS[:] = [r for r in _ACTIVE_AUTO_SESSIONS if r() is not None]
+        _ACTIVE_AUTO_SESSIONS.append(weakref.ref(session))
+        if not _PATCHED_TORCH:
+            _patch_torch_autostep()
+            _PATCHED_TORCH = True
+
+
+def _patch_torch_autostep() -> None:
+    global _OPTIMIZER_HOOK
+    try:
+        import torch
+        import torch.optim as optim
+    except ImportError:
+        return
+
+    # Patch torch.Tensor.backward to auto-record loss
+    orig_backward = torch.Tensor.backward
+
+    def _patched_backward(self, *args, **kwargs):
+        try:
+            if self.numel() == 1:
+                loss_val = float(self.detach().item())
+                for sref in list(_ACTIVE_AUTO_SESSIONS):
+                    s = sref()
+                    if s is not None and not s._closed and s.auto_step:
+                        s._auto_loss = loss_val
+        except Exception:
+            pass
+        return orig_backward(self, *args, **kwargs)
+
+    torch.Tensor.backward = _patched_backward
+
+    # Prefer PyTorch's public global post-step hook.  Besides being less invasive than replacing
+    # every optimizer's ``step`` method, this also covers optimizer classes imported later.
+    def _notify_opt_step(opt):
+        try:
+            opt_pids = {id(p) for g in getattr(opt, "param_groups", []) for p in g.get("params", [])}
+            for sref in list(_ACTIVE_AUTO_SESSIONS):
+                s = sref()
+                if s is not None and not s._closed and s.auto_step:
+                    try:
+                        mod_pids = {id(p) for p in s.model.parameters()}
+                        if opt_pids & mod_pids and not s._auto_recorded:
+                            s.step(loss=s._auto_loss, inputs=s._auto_inputs, _automatic=True)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    register_post_hook = getattr(optim, "register_optimizer_step_post_hook", None)
+    if callable(register_post_hook):
+        _OPTIMIZER_HOOK = register_post_hook(lambda opt, args, kwargs: _notify_opt_step(opt))
+        return
+
+    # PyTorch < 2.0 fallback.
+    def _wrap_step(cls):
+        if cls.__dict__.get("_nm_wrapped", False):
+            return
+        orig = getattr(cls, "step", None)
+        if orig is None or not callable(orig):
+            return
+        def _patched_step(self, *args, **kwargs):
+            res = orig(self, *args, **kwargs)
+            _notify_opt_step(self)
+            return res
+        cls.step = _patched_step
+        cls._nm_wrapped = True
+
+    for c in [optim.Optimizer] + optim.Optimizer.__subclasses__():
+        _wrap_step(c)
+
+    orig_init = optim.Optimizer.__init__
+    def _patched_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        _wrap_step(type(self))
+    optim.Optimizer.__init__ = _patched_init
+
+
+def _unwrap_primary_input(inputs):
+    """Extract primary tensor from tuples, lists, or Hugging Face dicts."""
+    if inputs is None:
+        return None
+    if isinstance(inputs, (tuple, list)) and len(inputs) > 0:
+        return _unwrap_primary_input(inputs[0])
+    if isinstance(inputs, dict):
+        for k in ("pixel_values", "images", "input_ids", "inputs", "x", "audio", "features"):
+            if k in inputs:
+                return _unwrap_primary_input(inputs[k])
+        return _unwrap_primary_input(next(iter(inputs.values()))) if inputs else None
+    return inputs
+
+
+def _input_kind(inputs, tensor: torch.Tensor | None = None) -> str:
+    """Best-effort modality label. Explicit dictionary keys beat shape heuristics."""
+    if isinstance(inputs, dict):
+        keys = {str(k).lower() for k in inputs}
+        if keys & {"input_values", "audio", "waveform", "speech"}:
+            return "audio"
+        if keys & {"pixel_values", "images", "image", "video", "frames"}:
+            return "vision"
+        if "input_ids" in keys:
+            return "text"
+        if keys & {"features", "tabular", "continuous_values"}:
+            return "tabular"
+    x = tensor if tensor is not None else _unwrap_primary_input(inputs)
+    if not isinstance(x, torch.Tensor):
+        return "unknown"
+    if not (x.is_floating_point() or x.is_complex()):
+        return "text"
+    if x.ndim >= 4:
+        return "vision"
+    if x.ndim == 3 and (x.shape[-2] > 4 or x.shape[-1] > 4):
+        return "vision"
+    # A long single channel vector is usually a waveform. Ambiguous vectors remain tabular;
+    # callers using dictionaries can disambiguate with an ``audio`` / ``input_values`` key.
+    if x.ndim == 2 and x.shape[-1] >= 256:
+        return "audio"
+    return "tabular"
+
+
+def _input_modalities(inputs) -> list[str]:
+    if isinstance(inputs, (tuple, list)):
+        out = []
+        for part in inputs:
+            for kind in _input_modalities(part):
+                if kind not in out:
+                    out.append(kind)
+        return out
+    if not isinstance(inputs, dict):
+        kind = _input_kind(inputs)
+        return [] if kind == "unknown" else [kind]
+    keys = {str(k).lower() for k in inputs}
+    out = []
+    if "input_ids" in keys:
+        out.append("text")
+    if keys & {"pixel_values", "images", "image", "video", "frames"}:
+        out.append("vision")
+    if keys & {"input_values", "audio", "waveform", "speech"}:
+        out.append("audio")
+    if keys & {"features", "tabular", "continuous_values"}:
+        out.append("tabular")
+    return out or [_input_kind(inputs)]
+
+
+def _add_multimodal_parts(reprs: dict, original, rows: list[int]) -> dict:
+    """Attach a bounded secondary text stream to a primary vision/audio representation."""
+    if not isinstance(original, dict) or not isinstance(original.get("input_ids"), torch.Tensor):
+        return reprs
+    ids = original["input_ids"]
+    selected = ids.detach()[torch.as_tensor(rows, dtype=torch.long, device=ids.device)]
+    tokens = selected.reshape(len(rows), -1)[:, :_MAX_TOKENS].cpu().tolist()
+    for b, values in zip(rows, tokens):
+        if isinstance(reprs.get(b), dict):
+            reprs[b]["kind"] = "multimodal"
+            reprs[b]["tokens"] = [int(v) for v in values]
+    return reprs
+
+
+def _vector_image(x: torch.Tensor) -> str:
+    """Encode a feature vector as a compact 16x16 bar/intensity map."""
+    v = torch.nan_to_num(x.float().reshape(1, 1, 1, -1), nan=0.0, posinf=0.0, neginf=0.0)
+    m = F.adaptive_avg_pool2d(v, (16, 16))[0, 0].cpu().numpy()
+    return encode_u8_16x16(m)
+
+
+def _audio_repr(x: torch.Tensor) -> dict:
+    """A bounded waveform plus log-magnitude spectrogram, both computed only on sampled rows."""
+    wave = torch.nan_to_num(x.float().flatten(), nan=0.0, posinf=0.0, neginf=0.0)
+    shown = F.adaptive_avg_pool1d(wave.reshape(1, 1, -1), min(128, wave.numel()))[0, 0]
+    n_fft = min(256, max(16, 2 ** int(math.floor(math.log2(max(16, wave.numel()))))))
+    if wave.numel() < n_fft:
+        wave = F.pad(wave, (0, n_fft - wave.numel()))
+    spec = torch.stft(wave, n_fft=n_fft, hop_length=max(4, n_fft // 4),
+                      window=torch.hann_window(n_fft, device=wave.device), return_complex=True)
+    spec = torch.log1p(spec.abs()).reshape(1, 1, *spec.shape)
+    tile = F.adaptive_avg_pool2d(spec, (16, 16))[0, 0].cpu().numpy()
+    return {"kind": "audio", "image": encode_u8_16x16(tile),
+            "waveform": [round(float(v), 5) for v in shown.cpu()]}
+
 
 def sample_reprs(inputs, rows: list[int], decode=None) -> dict:
     """JSON-safe representations of inputs[b] for b in rows (one host transfer for the batch):
     decode(x) as str, integer tokens as a list of ints (<= 64), float samples with >= 2 dims as a
-    16x16 thumbnail {"image": base64} (mean over channels). Rows without a representation are omitted."""
+    16x16 thumbnail {"image": base64} (mean over channels). Supports vision, audio, tabular, and text.
+    Rows without a representation are omitted."""
     if not rows:
+        return {}
+    original = inputs
+    inputs = _unwrap_primary_input(inputs)
+    if not isinstance(inputs, torch.Tensor):
         return {}
     if decode is not None:
         return {b: str(decode(inputs[b])) for b in rows}
@@ -60,11 +254,22 @@ def sample_reprs(inputs, rows: list[int], decode=None) -> dict:
         if not (x.is_floating_point() or x.is_complex()):
             toks = x.reshape(len(rows), -1)[:, :_MAX_TOKENS].cpu().tolist()
             return {b: [int(v) for v in t] for b, t in zip(rows, toks)}
-        if x.is_floating_point() and x.ndim >= 3:
-            img = x.float().reshape(len(rows), -1, *x.shape[-2:]).mean(1, keepdim=True)
-            img = torch.nan_to_num(img, nan=0.0, posinf=0.0, neginf=0.0)
-            img = F.adaptive_avg_pool2d(img, (16, 16))[:, 0].cpu().numpy()
-            return {b: {"image": encode_u8_16x16(m)} for b, m in zip(rows, img)}
+        if x.is_floating_point():
+            kind = _input_kind(original, inputs)
+            if kind == "vision" and x.ndim >= 3:
+                img = x.float().reshape(len(rows), -1, *x.shape[-2:]).mean(1, keepdim=True)
+                img = torch.nan_to_num(img, nan=0.0, posinf=0.0, neginf=0.0)
+                img = F.adaptive_avg_pool2d(img, (16, 16))[:, 0].cpu().numpy()
+                return _add_multimodal_parts(
+                    {b: {"kind": "vision", "image": encode_u8_16x16(m)} for b, m in zip(rows, img)},
+                    original, rows)
+            if x.ndim == 2:
+                if kind == "audio":
+                    return _add_multimodal_parts({b: _audio_repr(v) for b, v in zip(rows, x)}, original, rows)
+                return _add_multimodal_parts(
+                    {b: {"kind": "tabular", "image": _vector_image(v),
+                         "values": [round(float(z), 5) for z in v.flatten()[:_MAX_TOKENS].cpu()]}
+                     for b, v in zip(rows, x)}, original, rows)
     return {}
 
 
@@ -79,11 +284,17 @@ class Session:
                  host: str = "127.0.0.1", port: int = 7070, token: str | None = None,
                  open_browser: bool = False, max_units: int = 128, topk: int = 8, decode=None,
                  census_every: int = 25, probe=None, probe_size: int = 256, layout: str = "landmark",
-                 loss_fn=None, probe_targets=None):
+                 loss_fn=None, probe_targets=None, auto_step: bool = True):
         self.model = model
         self.every = max(1, int(every))
         self.decode = decode
         self.loss_fn, self.probe_targets = loss_fn, probe_targets
+        self.auto_step = bool(auto_step)
+        self._auto_inputs = None
+        self._auto_loss = None
+        self._last_auto_step = -1
+        self._auto_recorded = False
+        self._fwd_hook = None
         self.step_count = 0
         self.url: str | None = None
         self.adapter = TorchAdapter(model, max_units=max_units)
@@ -122,6 +333,25 @@ class Session:
         # flush frames/top-k/roles if the script exits (or crashes) without close()
         self._atexit = functools.partial(_close_at_exit, weakref.ref(self))
         atexit.register(self._atexit)
+
+        if self.auto_step:
+            try:
+                def _capture_forward(module, args, kwargs=None):
+                    self._auto_recorded = False
+                    if kwargs:
+                        self._auto_inputs = kwargs
+                    elif args:
+                        self._auto_inputs = args[0] if len(args) == 1 else args
+                if hasattr(self.model, "register_forward_pre_hook"):
+                    try:
+                        self._fwd_hook = self.model.register_forward_pre_hook(_capture_forward, with_kwargs=True)
+                    except TypeError:  # older PyTorch without with_kwargs
+                        self._fwd_hook = self.model.register_forward_pre_hook(
+                            lambda module, args: _capture_forward(module, args))
+                _register_auto_session(self)
+            except Exception:
+                pass
+
         if serve:
             self._serve(host, port, token, open_browser)
 
@@ -173,9 +403,15 @@ class Session:
                     dropped[1][1]()  # release the snapshot buffers the dropped frame's job owns
 
     # ---- training-loop API -----------------------------------------------------------------
-    def step(self, loss=None, inputs=None) -> None:
+    def step(self, loss=None, inputs=None, *, _automatic: bool = False) -> None:
         if self._closed:
             return
+        if not _automatic and self.auto_step and self._auto_recorded:
+            # A legacy explicit nm.step() call is a clear signal that this session is manually
+            # driven. Keep its first already-recorded step, then avoid future optimizer callbacks.
+            self.auto_step = False
+            return
+        self._last_auto_step = self.step_count
         try:
             if self.adapter.active:
                 self._sample(loss, inputs)
@@ -191,6 +427,8 @@ class Session:
         finally:
             self.step_count += 1
             self.adapter.active = self.step_count % self.every == 0
+            if _automatic:
+                self._auto_recorded = True
 
     def _sample(self, loss, inputs) -> None:
         stats, per_sample = self.adapter.collect(step=self.step_count, defer_updates=True)
@@ -225,12 +463,53 @@ class Session:
 
     def _live_image(self, inputs, stats):
         heat = self.adapter.take_live_heat()
-        if not isinstance(inputs, torch.Tensor) or not inputs.is_floating_point() or inputs.ndim != 4:
+        original = inputs
+        inputs = _unwrap_primary_input(inputs)
+        if not isinstance(inputs, torch.Tensor):
             return None
         try:
-            image = inputs[0].detach().float().cpu()
+            sample = inputs[0].detach()
+            if not (sample.is_floating_point() or sample.is_complex()):
+                text_repr = str(self.decode(sample)) if self.decode is not None else str(sample[:32].cpu().tolist())
+                return {"text": text_repr, "modality": "text", "heat": heat}
+
+            sample = sample.float().cpu()
+            primary_modality = _input_kind(original, inputs)
+            modalities = _input_modalities(original)
+            modality = "multimodal" if len(modalities) > 1 else primary_modality
+            extras = {}
+            if isinstance(original, dict) and isinstance(original.get("input_ids"), torch.Tensor):
+                token_row = original["input_ids"][0].detach().reshape(-1)[:_MAX_TOKENS].cpu().tolist()
+                extras["tokens"] = [int(v) for v in token_row]
+            if primary_modality == "audio" and sample.ndim == 1:
+                wave = torch.nan_to_num(sample, nan=0.0, posinf=0.0, neginf=0.0)
+                shown = F.adaptive_avg_pool1d(wave.reshape(1, 1, -1), min(128, wave.numel()))[0, 0]
+                extras["waveform"] = [round(float(v), 5) for v in shown]
+                n_fft = min(256, max(16, 2 ** int(math.floor(math.log2(max(16, wave.numel()))))))
+                if wave.numel() < n_fft:
+                    wave = F.pad(wave, (0, n_fft - wave.numel()))
+                spec = torch.stft(wave, n_fft=n_fft, hop_length=max(4, n_fft // 4),
+                                  window=torch.hann_window(n_fft), return_complex=True)
+                image = torch.log1p(spec.abs()).unsqueeze(0)
+            elif primary_modality == "tabular" and sample.ndim == 1:
+                extras["values"] = [round(float(v), 5) for v in sample.flatten()[:_MAX_TOKENS]]
+                n = sample.numel()
+                dim = max(8, int(math.ceil(math.sqrt(n))))
+                image = F.pad(sample, (0, dim * dim - n)).reshape(1, dim, dim)
+            elif sample.ndim >= 3:
+                image = sample if sample.ndim == 3 else sample[0]
+            elif sample.ndim == 2:
+                image = sample.unsqueeze(0)
+            elif sample.ndim == 1:
+                n = sample.numel()
+                dim = max(8, int(math.ceil(math.sqrt(n))))
+                padded = F.pad(sample, (0, dim * dim - n))
+                image = padded.reshape(1, dim, dim)
+            else:
+                image = sample.reshape(1, 16, 16)
+
             _, h, w = image.shape
-            scale = 64 / max(h, w)
+            scale = 64 / max(h, w, 1)
             size = (max(1, round(h * scale)), max(1, round(w * scale)))
             image = F.interpolate(image[None], size=size, mode="bilinear", align_corners=False)[0]
             lo, hi = image.min().item(), image.max().item()
@@ -240,9 +519,10 @@ class Session:
                 pixels = pixels[:, :, 0]
             else:
                 pixels = pixels[:, :, :3]
-            return {"png_b64": base64.b64encode(png_bytes(pixels)).decode("ascii"), "heat": heat}
+            return {"png_b64": base64.b64encode(png_bytes(pixels)).decode("ascii"),
+                    "heat": heat, "modality": modality, "modalities": modalities, **extras}
         except Exception:
-            self._warn_once("live image sampling failed")
+            self._warn_once("live input sampling failed")
             return None
 
     def _save_probe(self):
@@ -320,15 +600,14 @@ class Session:
 
     def _offer_topk(self, per_sample, inputs) -> None:
         g = self.adapter.graph
-        if g is None or not isinstance(inputs, torch.Tensor) or inputs.ndim == 0:
+        tensor = _unwrap_primary_input(inputs)
+        if g is None or not isinstance(tensor, torch.Tensor) or tensor.ndim == 0:
             return
-        if self.decode is None and inputs.is_floating_point() and inputs.ndim < 3:
-            return  # per-sample float vectors have no representation
         sampled = {n.id: n.sampled_units for n in g.nodes}
         offers = []
         for layer, ps in per_sample.items():
             units = sampled.get(layer)
-            if units is None or ps.ndim != 2 or ps.shape[0] != inputs.shape[0] or ps.shape[1] != len(units):
+            if units is None or ps.ndim != 2 or ps.shape[0] != tensor.shape[0] or ps.shape[1] != len(units):
                 continue
             vals, idx = ps.max(dim=0)
             offers.extend((layer, u, v, b) for u, v, b in zip(units, vals.tolist(), idx.tolist()))
@@ -395,7 +674,15 @@ class Session:
             except Exception:
                 self._warn_once("final census failed")
         self._closed = True
+        def _cleanup_auto():
+            if self._fwd_hook is not None:
+                try:
+                    self._fwd_hook.remove()
+                except Exception:
+                    pass
+                self._fwd_hook = None
         steps = [("unregistering exit hook", lambda: atexit.unregister(self._atexit)),
+                 ("cleaning auto hooks", _cleanup_auto),
                  ("final top-k/roles", self._queue_snapshot),
                  ("stopping background writer", self._stop_worker),
                  ("removing hooks", self.adapter.close),

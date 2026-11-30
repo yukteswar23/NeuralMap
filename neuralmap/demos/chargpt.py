@@ -89,7 +89,8 @@ def run(steps=1500, every=10, device=None, serve=True, port=7070, open_browser=F
     block, batch = model.block, 32
 
     nm = neuralmap.watch(model, every=every, name="chargpt", serve=serve, port=port,
-                         open_browser=open_browser, decode=lambda t: "".join(itos[i] for i in t.tolist()))
+                         open_browser=open_browser, decode=lambda t: "".join(itos[i] for i in t.tolist()),
+                         auto_step=False)
 
     def step_fn(step):
         ix = torch.randint(len(data) - block - 1, (batch,), device=device)

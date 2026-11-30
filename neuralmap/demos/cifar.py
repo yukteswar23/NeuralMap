@@ -74,7 +74,8 @@ def run(steps=600, every=10, device=None, serve=True, port=7070, open_browser=Fa
     x, y = x.to(device), y.to(device)
     model = CNN().to(device)
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
-    nm = neuralmap.watch(model, every=every, name="cifar", serve=serve, port=port, open_browser=open_browser)
+    nm = neuralmap.watch(model, every=every, name="cifar", serve=serve, port=port,
+                         open_browser=open_browser, auto_step=False)
 
     def step_fn(_step):
         ix = torch.randint(len(x), (64,), device=device)

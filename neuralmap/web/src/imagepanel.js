@@ -40,10 +40,10 @@ export async function mountImagePanel(root, atlas, census, store, client) {
   let layer = '', frame = null, box = null;
   root.classList.add('image-panel');
   root.innerHTML = `<header><b>Image → neurons</b><button type="button" class="ip-toggle">Hide</button></header>
-    <div class="ip-body"><div class="ip-stage"><img alt="current training input"><canvas></canvas></div>
+    <div class="ip-body"><canvas class="ip-signal" aria-label="input signal plot"></canvas><div class="ip-stage"><img alt="current training input"><canvas></canvas></div>
     <select aria-label="Activation heat layer"></select><p class="ip-legend">Patch highlighting combines receptive-field geometry with probe census mean |a|; it is not the current image's per-neuron response.</p>
     <div class="ip-patches"></div></div>`;
-  const img = root.querySelector('img'), canvas = root.querySelector('canvas'), select = root.querySelector('select'), patches = root.querySelector('.ip-patches');
+  const img = root.querySelector('img'), canvas = root.querySelector('.ip-stage canvas'), signal = root.querySelector('.ip-signal'), select = root.querySelector('select'), patches = root.querySelector('.ip-patches');
   root.querySelector('.ip-toggle').onclick = () => root.classList.toggle('collapsed');
 
   const drawHeat = () => {
@@ -57,11 +57,53 @@ export async function mountImagePanel(root, atlas, census, store, client) {
   const setFrame = (f) => {
     frame = f; const live = f?.live_image;
     if (!live) return;
-    root.classList.add('on'); img.src = `data:image/png;base64,${live.png_b64}`;
-    const names = Object.keys(live.heat ?? {}); if (!names.includes(layer)) layer = names[0] ?? '';
-    select.innerHTML = names.map((n) => `<option>${n}</option>`).join(''); select.value = layer;
-    img.onload = () => { canvas.width = img.clientWidth; canvas.height = img.clientHeight; drawHeat(); };
-    drawHeat();
+    root.classList.add('on');
+    const titleEl = root.querySelector('header b');
+    const modality = (live.modality || 'input').toUpperCase();
+    if (titleEl) titleEl.textContent = `${modality} → neurons`;
+
+    let tokenEl = root.querySelector('.ip-token-repr');
+    if (Array.isArray(live.tokens)) {
+      if (!tokenEl) {
+        tokenEl = document.createElement('div'); tokenEl.className = 'ip-token-repr';
+        root.querySelector('.ip-stage').before(tokenEl);
+      }
+      tokenEl.textContent = `tokens  ${live.tokens.join(' ')}`;
+    } else tokenEl?.remove();
+
+    const values = live.waveform ?? live.values;
+    signal.style.display = Array.isArray(values) && values.length ? 'block' : 'none';
+    if (signal.style.display === 'block') {
+      const rect = signal.getBoundingClientRect(), dpr = Math.min(devicePixelRatio || 1, 2);
+      signal.width = Math.max(1, Math.round(rect.width * dpr)); signal.height = Math.round(62 * dpr);
+      const g = signal.getContext('2d'), w = signal.width, h = signal.height;
+      g.clearRect(0, 0, w, h); g.strokeStyle = getComputedStyle(root).getPropertyValue('--grid');
+      g.beginPath(); g.moveTo(0, h / 2); g.lineTo(w, h / 2); g.stroke();
+      const lo = Math.min(...values), hi = Math.max(...values), span = Math.max(hi - lo, 1e-9);
+      g.strokeStyle = getComputedStyle(root).getPropertyValue('--accent'); g.lineWidth = dpr;
+      g.beginPath(); values.forEach((v, i) => { const x = i * w / Math.max(1, values.length - 1), y = h - (v - lo) / span * h; i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke();
+      signal.title = live.waveform ? 'Downsampled waveform' : 'Feature intensity profile';
+    }
+
+    if (live.png_b64) {
+      root.querySelector('.ip-text-repr')?.remove();
+      img.style.display = 'block'; canvas.style.display = 'block';
+      img.src = `data:image/png;base64,${live.png_b64}`;
+      const names = Object.keys(live.heat ?? {}); if (!names.includes(layer)) layer = names[0] ?? '';
+      select.innerHTML = names.map((n) => `<option>${n}</option>`).join(''); select.value = layer;
+      img.onload = () => { canvas.width = img.clientWidth; canvas.height = img.clientHeight; drawHeat(); };
+      drawHeat();
+    } else if (live.text) {
+      img.style.display = 'none'; canvas.style.display = 'none';
+      let textEl = root.querySelector('.ip-text-repr');
+      if (!textEl) {
+        textEl = document.createElement('pre');
+        textEl.className = 'ip-text-repr';
+        textEl.style.cssText = 'max-height:160px;overflow:auto;font-size:11px;padding:6px;background:var(--tint);border-left:2px solid var(--accent);white-space:pre-wrap;';
+        root.querySelector('.ip-stage').appendChild(textEl);
+      }
+      textEl.textContent = live.text;
+    }
   };
   select.onchange = () => { layer = select.value; drawHeat(); };
   canvas.onpointermove = async (e) => {
